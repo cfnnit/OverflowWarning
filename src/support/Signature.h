@@ -26,7 +26,7 @@ enum class Origin {
 // The features reserved for official builds (Bluetooth and Windows Hello for Android). Debug
 // builds (WSA-Next_debug.exe, development only) have them unsigned.
 [[nodiscard]] inline bool OfficialFeatures() {
-#ifdef _DEBUG
+#if defined(_DEBUG) || defined(WN_FORK_BUILD)
     return true;
 #else
     return Official();

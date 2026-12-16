@@ -1,0 +1,50 @@
+# Building the fork's ANGLE (libEGL.dll, libGLESv2.dll)
+
+Built on 2026-12-17 on the user's PC; the result runs in WSA 2407 with gfxstream and was checked to
+boot Android, report OpenGL ES 3.1 and ASTC, and run the game.
+
+## Source
+
+- depot_tools and ANGLE in `D:\GameRunner\angle` (`sync.ps1`): ANGLE branch `chromium/8037`,
+  commit `b52e7ee002` (the same commit as WSA-Next's shipped DLLs), `gclient sync -D --no-history`.
+- Patches, in this order, from `graphics/patches`:
+  1. `angle-chromium-8037-context-switch-rebind.patch`
+  2. `angle-chromium-8037-vulkan-d3d11-interop.patch`
+  3. `angle-chromium-8037-context-init-errors.patch`
+  4. `angle-chromium-8037-egl-trace.patch`
+  5. `angle-chromium-8037-mugimido-disk-cache-astc.patch` (this fork)
+
+## Toolchain adjustments (local, not patches)
+
+The machine has Visual Studio 18 Build Tools and Windows SDK 10.0.26100 only:
+
+- `vs2026_install=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools`,
+  `DEPOT_TOOLS_WIN_TOOLCHAIN=0`.
+- `build/vs_toolchain.py`, `build/toolchain/win/setup_toolchain.py`: `SDK_VERSION = '10.0.26100.0'`
+  (upstream expects 10.0.28000.0).
+- `build/config/win/BUILD.gn`: `NTDDI_VERSION=NTDDI_WIN11_GE` (upstream `NTDDI_WIN11_BR`, unknown
+  to SDK 26100's headers).
+- `build/vs_toolchain.py`: `dbghelp.dll` optional (Debugging Tools for Windows not installed; not
+  needed by the DLLs).
+
+## gn args (`gen.ps1`, `out\WSA`)
+
+```
+is_debug=false is_component_build=false target_cpu="x64" is_clang=true symbol_level=1
+angle_force_context_check_every_call=true angle_build_tests=false angle_enable_wgpu=false
+```
+
+`angle_enable_wgpu=false`: the WebGPU back end pulls in DXC, which needs ATL (not installed).
+
+## Build and deploy
+
+`build.ps1` runs `autoninja -C out\WSA libEGL libGLESv2` at below-normal priority (first build about
+1 hour on an i7-1165G7). Stop WSA (WsaClient `/shutdown`; wait until `WsaService` is Stopped), copy
+the two DLLs over `D:\WSA-Next`, start WSA. Originals: `D:\GameRunner\backup\*.orig`.
+
+A WSA-Next update overwrites these DLLs.
+
+## Switches
+
+- `ANGLE_WSA_DISK_CACHE=0`: no disk blob cache. `ANGLE_WSA_DISK_CACHE_DIR`: other directory.
+- `ANGLE_WSA_GUEST_ASTC=0`: do not patch gfxstream's ASTC gate in memory.

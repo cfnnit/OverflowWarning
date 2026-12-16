@@ -628,7 +628,7 @@ std::uint32_t HelloRememberMinutes() { return Settings::ReadDword(kHelloRemember
 
 void SetHelloRememberMinutes(std::uint32_t minutes) { Settings::WriteDword(kHelloRememberSetting, minutes); }
 
-bool StopWithLastWindowEnabled() { return Settings::ReadDword(kStopWithLastWindowSetting, 0) != 0; }
+bool StopWithLastWindowEnabled() { return Settings::ReadDword(kStopWithLastWindowSetting, Config::kFork ? 1 : 0) != 0; }
 
 Result<> SetStopWithLastWindow(bool enabled) {
     if (enabled)

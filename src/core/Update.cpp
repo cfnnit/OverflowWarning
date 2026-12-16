@@ -69,7 +69,7 @@ fs::path SavedFolder() {
     return folder.empty() ? DefaultFolder() : fs::path(folder);
 }
 
-bool AutomaticCheck() { return Settings::ReadDword(kAutomaticSetting, 1) != 0; }
+bool AutomaticCheck() { return Settings::ReadDword(kAutomaticSetting, Config::kFork ? 0 : 1) != 0; }
 
 void SetAutomaticCheck(bool on) { Settings::WriteDword(kAutomaticSetting, on ? 1 : 0); }
 
@@ -87,6 +87,7 @@ bool CheckDue() {
 
 const AppRelease* NewerApp(const Manifest& manifest) {
     // An official build only: a build from the sources is updated from the sources.
+    if (Config::kFork) return nullptr;  // mugimido fork: the app is rebuilt from this tree, never replaced by upstream
     if (!manifest.official || !manifest.app || !Signature::OfficialFeatures()) return nullptr;
     return CompareVersions(manifest.app->version, Config::kAppVersion) > 0 ? &*manifest.app : nullptr;
 }

@@ -763,6 +763,7 @@ Result<> LaunchAndroid() {
         googlePlay = std::regex_search(raw, variant, kVariant) && variant[1].str().find("Google") != std::string::npos;
     }
     if (const std::wstring chosen = LaunchButtonApp(); !chosen.empty() && AndroidAppListed(chosen)) return LaunchAndroidApp(folder, chosen);
+    if (Config::kFork && AndroidAppListed(Config::kForkGame)) return LaunchAndroidApp(folder, Config::kForkGame);
     return LaunchAndroidApp(folder, googlePlay ? L"com.android.vending" : L"com.android.settings");
 }
 

@@ -7,6 +7,10 @@
 namespace WN::Config {
 
 inline constexpr wchar_t kAppTitle[] = L"WSA-Next";
+// mugimido fork: a private single-game build. It serves the bridges without the publisher
+// signature, never updates itself from upstream, and opens kForkGame by default.
+inline constexpr bool kFork = true;
+inline constexpr wchar_t kForkGame[] = L"com.zy.wqmt.global";
 // Major.minor.patch, compared field by field (core/Update.h) and as WSA-Next Setup's ProductVersion
 // (Windows Installer compares three fields, the third at most 65535): every published build of
 // WSA-Next.exe raises the patch number, or the update does not reach anyone.
