@@ -10,8 +10,13 @@ pub const ASTC_THREADS: &str = "astc_threads";
 pub const TEXTURE_CACHE: &str = "texture_cache";
 pub const TEXTURE_CACHE_MAX_MB: &str = "texture_cache_max_mb";
 pub const TEXTURE_CACHE_MIN_PIXELS: &str = "texture_cache_min_pixels";
+/// Parent folder of angle-blob-cache and angle-texture-cache (absolute, UTF-8, no quotes; empty = default).
+/// Changed only through the cache-location row (WSA stopped), never through IniValues.
+pub const CACHE_DIR: &str = "cache_dir";
 
-pub const ENV_OVERRIDES: [(&str, &str); 7] = [
+/// Environment variables the DLL reads before the file (the env value wins). The blob-cache folder
+/// variable has no ini key.
+pub const ENV_OVERRIDES: [(&str, &str); 9] = [
     (DISK_CACHE, "ANGLE_WSA_DISK_CACHE"),
     (GUEST_ASTC, "ANGLE_WSA_GUEST_ASTC"),
     (ASTC_DECODER, "ANGLE_WSA_ASTC_DECODER"),
@@ -19,6 +24,8 @@ pub const ENV_OVERRIDES: [(&str, &str); 7] = [
     (TEXTURE_CACHE, "ANGLE_WSA_TEXTURE_CACHE"),
     (TEXTURE_CACHE_MAX_MB, "ANGLE_WSA_TEXTURE_CACHE_MAX_MB"),
     (TEXTURE_CACHE_MIN_PIXELS, "ANGLE_WSA_TEXTURE_CACHE_MIN_PIXELS"),
+    (CACHE_DIR, crate::paths::CACHE_DIR_ENV),
+    ("", crate::paths::BLOB_CACHE_DIR_ENV),
 ];
 
 pub struct IniFile {
@@ -205,6 +212,25 @@ mod tests {
             ini.to_text(),
             "# head\r\ndisk_cache=1 # inline\r\nfoo=bar\r\n\r\nastc_threads=8\r\nastc_threads=8\r\ntexture_cache=1\r\n"
         );
+    }
+
+    #[test]
+    fn cache_dir_korean_round_trip() {
+        let dir = std::env::temp_dir().join(format!("oww-ini-test-{}", std::process::id()));
+        let path = dir.join("mugimido.ini");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "# 설정\r\ndisk_cache=1\r\nfoo=바\r\n").unwrap();
+        save_values(&path, &[(CACHE_DIR, r"D:\게임 캐시\Oww".to_string())]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "# 설정\r\ndisk_cache=1\r\nfoo=바\r\ncache_dir=D:\\게임 캐시\\Oww\r\n"
+        );
+        let ini = IniFile::load(&path).unwrap();
+        assert_eq!(ini.get(CACHE_DIR).as_deref(), Some(r"D:\게임 캐시\Oww"));
+        save_values(&path, &[(CACHE_DIR, String::new())]).unwrap();
+        assert_eq!(IniFile::load(&path).unwrap().get(CACHE_DIR), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

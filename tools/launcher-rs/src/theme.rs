@@ -1,6 +1,7 @@
 //! Colors, fonts, egui visuals and the flat custom widgets.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Response, Sense, Stroke,
@@ -34,23 +35,50 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, bold_family())
 }
 
-/// Malgun Gothic from the Windows font folder (not embedded); egui's fonts stay as fallback.
-pub fn install_fonts(ctx: &egui::Context) {
+/// Fonts from the Windows font folder (not embedded): Malgun Gothic, and for the English UI Segoe
+/// UI in front of it (Malgun Gothic draws the backslash as a won sign, which garbles paths in
+/// English). egui's own fonts stay as the last fallback, so every widget still renders when the
+/// files are missing. `system = false` skips the lookup (review renders of that case). Called again
+/// when the language changes.
+/// Set when a Windows font was loaded (egui's own fonts have no arrow glyphs).
+static SYSTEM_FONT: AtomicBool = AtomicBool::new(false);
+
+/// "←" for the back links, "<" when only egui's own fonts are available.
+pub fn back_arrow() -> &'static str {
+    if SYSTEM_FONT.load(Ordering::Relaxed) { "\u{2190}" } else { "<" }
+}
+
+pub fn install_fonts(ctx: &egui::Context, system: bool, english: bool) {
     let mut defs = FontDefinitions::default();
     let windir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-    let regular = std::fs::read(windir.join(r"Fonts\malgun.ttf")).ok();
-    let boldf = std::fs::read(windir.join(r"Fonts\malgunbd.ttf")).ok();
+    let read = |name: &str| if system { std::fs::read(windir.join("Fonts").join(name)).ok() } else { None };
     let defaults_prop = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut bold_list = Vec::new();
-    if let Some(b) = boldf {
-        defs.font_data.insert("malgunbd".into(), Arc::new(FontData::from_owned(b)));
-        bold_list.push("malgunbd".to_string());
+    // (key, file, regular list?, bold list?) in priority order
+    let mut files = Vec::new();
+    if english {
+        files.push(("segoeuib", "segoeuib.ttf", false, true));
+        files.push(("segoeui", "segoeui.ttf", true, false));
     }
-    if let Some(r) = regular {
-        defs.font_data.insert("malgun".into(), Arc::new(FontData::from_owned(r)));
-        defs.families.entry(FontFamily::Proportional).or_default().insert(0, "malgun".into());
+    files.push(("malgunbd", "malgunbd.ttf", false, true));
+    files.push(("malgun", "malgun.ttf", true, true));
+    let (mut regular, mut bold_list) = (Vec::new(), Vec::new());
+    for (key, file, reg, bold) in files {
+        let Some(bytes) = read(file) else { continue };
+        defs.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
+        if reg {
+            regular.push(key.to_string());
+        }
+        if bold {
+            bold_list.push(key.to_string());
+        }
+    }
+    SYSTEM_FONT.store(!regular.is_empty(), Ordering::Relaxed);
+    if regular.iter().any(|k| k == "malgun") {
         defs.families.entry(FontFamily::Monospace).or_default().push("malgun".into());
-        bold_list.push("malgun".to_string());
+    }
+    let prop = defs.families.entry(FontFamily::Proportional).or_default();
+    for (i, k) in regular.into_iter().enumerate() {
+        prop.insert(i, k);
     }
     bold_list.extend(defaults_prop);
     defs.families.insert(bold_family(), bold_list);
@@ -395,7 +423,7 @@ pub fn usage_row(ui: &mut Ui, frac: f32, text: &str, can_clear: bool) -> bool {
         }
         p.text(pos2(rect.left(), bar.bottom() + 5.0), egui::Align2::LEFT_TOP, text, body(13.5), TEXT);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if button(ui, "비우기", Kind::Secondary, can_clear).clicked() {
+            if button(ui, tr!("비우기", "Clear"), Kind::Secondary, can_clear).clicked() {
                 clear = true;
             }
         });

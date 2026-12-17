@@ -2,6 +2,9 @@
 //! Overflow Warning: launcher for Path to Nowhere (무기미도) on WSA-Next with the Oww graphics DLLs.
 //! See README.md and ..\launcher\SPEC.md.
 
+#[macro_use]
+mod i18n;
+
 mod app;
 mod ini;
 mod paths;
@@ -14,7 +17,7 @@ mod wsa;
 
 use eframe::egui;
 
-/// Window / taskbar icon (the user's picture, embedded).
+/// Window / taskbar icon (assets/app-256.png, embedded).
 fn window_icon() -> egui::IconData {
     match image::load_from_memory(include_bytes!("../assets/app-256.png")) {
         Ok(img) => {
@@ -29,6 +32,9 @@ fn main() -> eframe::Result<()> {
     // `--shot <scene> <out.png>`: render one view with fake status values into a PNG and exit
     // (for review; no system calls that change anything, no settings writes).
     let args: Vec<String> = std::env::args().collect();
+    // `--lang ko|en|auto` (review renders, elevated helper); the window itself follows the setting.
+    let lang_arg = i18n::from_args(&args);
+    i18n::apply(lang_arg.unwrap_or_default());
     // Elevated helper modes (--oww-install / --oww-restore): copy + verify, no window.
     if let Some(code) = setup::cli(&args) {
         std::process::exit(code);
@@ -38,7 +44,7 @@ fn main() -> eframe::Result<()> {
             let scene = args.get(i + 1).and_then(|s| app::Scene::parse(s));
             let out = args.get(i + 2).map(std::path::PathBuf::from);
             match (scene, out) {
-                (Some(s), Some(o)) => Some(app::Shot::new(s, o)),
+                (Some(s), Some(o)) => Some(app::Shot::new(s, o, lang_arg.unwrap_or_default(), args.iter().any(|a| a == "--no-system-fonts"))),
                 _ => return Ok(()),
             }
         }

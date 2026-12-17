@@ -18,7 +18,7 @@ pub struct Cancelled;
 
 impl std::fmt::Display for Cancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("취소됨")
+        f.write_str(tr!("취소됨", "cancelled"))
     }
 }
 
@@ -80,7 +80,7 @@ pub fn run(exe: &Path, args: &[&str], timeout: Duration, kill_on_timeout: bool) 
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("{} 실행 실패: {e}", exe.display()))?;
+        .map_err(|e| trf!("{} 실행 실패: {e}", "could not run {}: {e}", exe.display()))?;
     let out_rx = reader(child.stdout.take().unwrap());
     let err_rx = reader(child.stderr.take().unwrap());
 

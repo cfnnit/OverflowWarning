@@ -1,4 +1,4 @@
-//! WSA control, status and file management (port of Wsa.cs / play.ps1). Everything here may block:
+//! WSA control, status and file management. Everything here may block:
 //! call it from a worker thread only.
 
 use std::io::Read;
@@ -115,13 +115,13 @@ pub fn query_service() -> ServiceInfo {
 
 pub fn service_text(s: SvcState) -> String {
     match s {
-        SvcState::Stopped => "중지됨".into(),
-        SvcState::Running => "실행 중".into(),
-        SvcState::StartPending => "시작 중".into(),
-        SvcState::StopPending => "중지 중(StopPending)".into(),
-        SvcState::Missing => "없음".into(),
-        SvcState::Unknown => "알 수 없음".into(),
-        SvcState::Other(n) => format!("상태 {n}"),
+        SvcState::Stopped => tr!("중지됨", "stopped").into(),
+        SvcState::Running => tr!("실행 중", "running").into(),
+        SvcState::StartPending => tr!("시작 중", "starting").into(),
+        SvcState::StopPending => tr!("중지 중(StopPending)", "stopping (StopPending)").into(),
+        SvcState::Missing => tr!("없음", "missing").into(),
+        SvcState::Unknown => tr!("알 수 없음", "unknown").into(),
+        SvcState::Other(n) => trf!("상태 {n}", "state {n}"),
     }
 }
 
@@ -141,29 +141,75 @@ pub fn sha256(path: &Path) -> Option<String> {
     Some(h.finalize().iter().map(|b| format!("{b:02X}")).collect())
 }
 
-pub const FORK: &str = "Oww";
-pub const ORIGINAL: &str = "WSA-Next 원본";
-pub const UNKNOWN: &str = "알 수 없음";
-
-/// "Oww" / "WSA-Next 원본" / "알 수 없음" / "없음" for libGLESv2.dll or libEGL.dll.
-pub fn dll_state(name: &str, fork_dir: &Path) -> String {
-    let Some(inst) = sha256(&paths::installed(name)) else { return "없음".into() };
-    if Some(&inst) == sha256(&fork_dir.join(name)).as_ref() {
-        return FORK.into();
-    }
-    if Some(&inst) == sha256(&paths::orig(name)).as_ref() {
-        return ORIGINAL.into();
-    }
-    UNKNOWN.into()
+/// Which build of libGLESv2.dll / libEGL.dll is installed (by SHA-256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DllState {
+    Oww,
+    Original,
+    Unknown,
+    Missing,
 }
 
-pub fn gfx_state() -> String {
-    let Some(inst) = sha256(&paths::installed(GFX)) else { return "없음".into() };
+impl DllState {
+    /// "Oww" / "WSA-Next 원본" / "알 수 없음" / "없음" in the UI language.
+    pub fn text(self) -> &'static str {
+        match self {
+            DllState::Oww => "Oww",
+            DllState::Original => tr!("WSA-Next 원본", "WSA-Next original"),
+            DllState::Unknown => tr!("알 수 없음", "unknown"),
+            DllState::Missing => tr!("없음", "missing"),
+        }
+    }
+
+    pub fn warn(self) -> bool {
+        matches!(self, DllState::Unknown | DllState::Missing)
+    }
+}
+
+pub fn dll_state(name: &str, fork_dir: &Path) -> DllState {
+    let Some(inst) = sha256(&paths::installed(name)) else { return DllState::Missing };
+    if Some(&inst) == sha256(&fork_dir.join(name)).as_ref() {
+        return DllState::Oww;
+    }
+    if Some(&inst) == sha256(&paths::orig(name)).as_ref() {
+        return DllState::Original;
+    }
+    DllState::Unknown
+}
+
+/// gfxstream_backend.dll compared with its backup (or the known WSA 2407.40000.4.0 hash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GfxState {
+    Missing,
+    Original,
+    Modified,
+    KnownOriginal,
+    UnknownNoBackup,
+}
+
+impl GfxState {
+    pub fn text(self) -> &'static str {
+        match self {
+            GfxState::Missing => tr!("없음", "missing"),
+            GfxState::Original => tr!("WSA-Next 원본", "WSA-Next original"),
+            GfxState::Modified => tr!("수정됨", "modified"),
+            GfxState::KnownOriginal => tr!("WSA-Next 원본 (알려진 버전)", "WSA-Next original (known version)"),
+            GfxState::UnknownNoBackup => tr!("알 수 없음 (백업 없음)", "unknown (no backup)"),
+        }
+    }
+
+    pub fn warn(self) -> bool {
+        matches!(self, GfxState::Missing | GfxState::Modified)
+    }
+}
+
+pub fn gfx_state() -> GfxState {
+    let Some(inst) = sha256(&paths::installed(GFX)) else { return GfxState::Missing };
     match sha256(&paths::orig(GFX)) {
-        Some(o) if o == inst => ORIGINAL.into(),
-        Some(_) => "수정됨".into(),
-        None if inst == paths::KNOWN_GFXSTREAM_SHA256 => "WSA-Next 원본 (알려진 버전)".into(),
-        None => "알 수 없음 (백업 없음)".into(),
+        Some(o) if o == inst => GfxState::Original,
+        Some(_) => GfxState::Modified,
+        None if inst == paths::KNOWN_GFXSTREAM_SHA256 => GfxState::KnownOriginal,
+        None => GfxState::UnknownNoBackup,
     }
 }
 
@@ -207,8 +253,25 @@ impl WideZ for std::ffi::OsStr {
 
 #[derive(Clone, Debug, Default)]
 pub struct WsaNextInfo {
+    pub exe_missing: bool,
+    /// WSA-Next's own version ("?" when unknown).
     pub version: String,
+    /// "WSA package" line of `WSA-Next.exe status`.
+    pub package: Option<String>,
     pub android_release: Option<String>,
+}
+
+impl WsaNextInfo {
+    /// The version line for the status view, in the UI language.
+    pub fn text(&self) -> String {
+        if self.exe_missing {
+            return tr!("WSA-Next.exe 없음", "WSA-Next.exe missing").into();
+        }
+        match &self.package {
+            Some(p) => trf!("{} / 패키지 {p}", "{} / package {p}", self.version),
+            None => self.version.clone(),
+        }
+    }
 }
 
 /// `WSA-Next.exe status` is only run while WSA is already running: it reports Android details
@@ -216,7 +279,7 @@ pub struct WsaNextInfo {
 pub fn wsa_next_info(running: bool) -> WsaNextInfo {
     let exe = paths::wsa_next_exe();
     if !exe.is_file() {
-        return WsaNextInfo { version: "WSA-Next.exe 없음".into(), android_release: None };
+        return WsaNextInfo { exe_missing: true, ..Default::default() };
     }
     let (mut front, mut package, mut release) = (None, None, None);
     let r = if running { proc::run(&exe, &["status"], Duration::from_secs(30), true).ok() } else { None };
@@ -232,21 +295,17 @@ pub fn wsa_next_info(running: bool) -> WsaNextInfo {
             }
         }
     }
-    let front = front.or_else(|| file_version(&exe)).unwrap_or_else(|| "?".into());
-    let version = match package {
-        Some(p) => format!("{front} / 패키지 {p}"),
-        None => front,
-    };
-    WsaNextInfo { version, android_release: release }
+    let version = front.or_else(|| file_version(&exe)).unwrap_or_else(|| "?".into());
+    WsaNextInfo { exe_missing: false, version, package, android_release: release }
 }
 
 #[derive(Clone, Debug)]
 pub struct StatusInfo {
     pub running: bool,
     pub service: ServiceInfo,
-    pub gles: String,
-    pub egl: String,
-    pub gfx: String,
+    pub gles: DllState,
+    pub egl: DllState,
+    pub gfx: GfxState,
     pub wsa_next: WsaNextInfo,
 }
 
@@ -317,15 +376,24 @@ pub fn thousands(n: u64) -> String {
 }
 
 pub fn folder_text(f: &FolderInfo) -> String {
-    if f.exists { format!("{}, 파일 {}개", human(f.bytes), thousands(f.files)) } else { "없음".into() }
+    if f.exists {
+        trf!("{}, 파일 {}개", "{}, {} files", human(f.bytes), thousands(f.files))
+    } else {
+        tr!("없음", "none").into()
+    }
 }
 
 /// Deletes the contents of one of the launcher-owned data folders (keeps the folder).
 pub fn clear_folder(dir: &Path) -> Result<(u32, u32), String> {
-    let allowed = [paths::blob_cache(), paths::texture_cache(), paths::trace()];
+    // the configured cache folders (paths::cache_root) and the trace folder; a blob cache folder
+    // chosen through ANGLE_WSA_DISK_CACHE_DIR is never cleared by the launcher
+    let mut allowed = vec![paths::texture_cache(), paths::trace()];
+    if !paths::blob_cache_from_env() {
+        allowed.push(paths::blob_cache());
+    }
     let norm = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
     if !allowed.iter().any(|a| norm(a) == norm(dir)) {
-        return Err(format!("허용되지 않은 폴더: {}", dir.display()));
+        return Err(trf!("허용되지 않은 폴더: {}", "Folder not allowed: {}", dir.display()));
     }
     if !dir.is_dir() {
         return Ok((0, 0));
@@ -382,18 +450,18 @@ fn release_adb(_log: Log) -> Result<(), Cancelled> {
 pub fn stop(log: Log) -> Result<StopOutcome, Cancelled> {
     release_adb(log)?;
     if !is_running() && matches!(query_service().state, SvcState::Stopped | SvcState::Missing) {
-        log("WSA는 이미 꺼져 있습니다.".into());
+        log(tr!("WSA는 이미 꺼져 있습니다.", "WSA is already off.").into());
         return Ok(StopOutcome::Stopped);
     }
-    log("WSA 끄는 중… (WsaClient /shutdown)".into());
+    log(tr!("WSA 끄는 중… (WsaClient /shutdown)", "Stopping WSA… (WsaClient /shutdown)").into());
     match proc::run(&paths::wsa_client_alias(), &["/shutdown"], Duration::from_secs(60), true) {
-        Ok(r) if r.timed_out => log("WsaClient /shutdown 이 60초 안에 끝나지 않았습니다.".into()),
+        Ok(r) if r.timed_out => log(tr!("WsaClient /shutdown 이 60초 안에 끝나지 않았습니다.", "WsaClient /shutdown did not finish within 60 s.").into()),
         Ok(_) => {}
         Err(e) => {
             if proc::cancelled() {
                 return Err(Cancelled);
             }
-            log(format!("WsaClient 실행 실패: {e}"));
+            log(trf!("WsaClient 실행 실패: {e}", "Could not run WsaClient: {e}"));
         }
     }
     let start = Instant::now();
@@ -402,24 +470,25 @@ pub fn stop(log: Log) -> Result<StopOutcome, Cancelled> {
         svc = query_service();
         if !is_running() && matches!(svc.state, SvcState::Stopped | SvcState::Missing) {
             release_adb(log)?; // in case something reconnected while WSA was shutting down
-            log(format!("WSA 꺼짐 ({}초).", start.elapsed().as_secs()));
+            log(trf!("WSA 꺼짐 ({}초).", "WSA stopped ({} s).", start.elapsed().as_secs()));
             return Ok(StopOutcome::Stopped);
         }
         proc::sleep(Duration::from_secs(1))?;
     }
     if svc.state == SvcState::StopPending {
-        log(format!("WsaService 가 StopPending 상태에 멈춰 있습니다 (PID {}).", svc.pid));
+        log(trf!("WsaService 가 StopPending 상태에 멈춰 있습니다 (PID {}).", "WsaService is stuck in StopPending (PID {}).", svc.pid));
         return Ok(StopOutcome::StopPending(svc.pid));
     }
-    log(format!(
+    log(trf!(
         "WSA가 아직 꺼지지 않았습니다 (서비스: {}, 프로세스 남음: {}).",
+        "WSA has not stopped yet (service: {}, processes left: {}).",
         service_text(svc.state),
-        if is_running() { "예" } else { "아니요" }
+        if is_running() { tr!("예", "yes") } else { tr!("아니요", "no") }
     ));
     Ok(StopOutcome::StillRunning)
 }
 
-// ---------------------------------------------------------------- start (port of play.ps1)
+// ---------------------------------------------------------------- start
 
 pub(crate) fn adb(timeout_s: u64, args: &[&str]) -> Result<ProcResult, Cancelled> {
     match proc::run(&paths::adb(), args, Duration::from_secs(timeout_s), true) {
@@ -443,16 +512,16 @@ fn wait_boot(log: Log, allow_launch_fallback: bool) -> Result<bool, Cancelled> {
             return Ok(true);
         }
         if i > 0 && i % 5 == 0 {
-            log(format!("Android 부팅 기다리는 중… ({}초)", i * 3));
+            log(trf!("Android 부팅 기다리는 중… ({}초)", "Waiting for Android to boot… ({} s)", i * 3));
         }
         if allow_launch_fallback && !launched && i == 10 && !process_exists("vmmemWSA") && exe.is_file() {
             launched = true;
-            log("adb connect 로 시작되지 않아 WSA-Next.exe launch 를 실행합니다.".into());
+            log(tr!("adb connect 로 시작되지 않아 WSA-Next.exe launch 를 실행합니다.", "adb connect did not start it; running WSA-Next.exe launch.").into());
             if let Err(e) = proc::run(&exe, &["launch"], Duration::from_secs(60), false) {
                 if proc::cancelled() {
                     return Err(Cancelled);
                 }
-                log(format!("WSA-Next.exe launch 실패: {e}"));
+                log(trf!("WSA-Next.exe launch 실패: {e}", "WSA-Next.exe launch failed: {e}"));
             }
         }
         proc::sleep(Duration::from_secs(3))?;
@@ -471,7 +540,7 @@ fn check_adb(log: Log) -> bool {
     if a.is_file() {
         return true;
     }
-    log(format!("adb.exe 없음: {} (설치 프로그램을 다시 실행하세요)", a.display()));
+    log(trf!("adb.exe 없음: {} (설치 프로그램을 다시 실행하세요)", "adb.exe missing: {} (run the installer again)", a.display()));
     false
 }
 
@@ -480,12 +549,16 @@ pub fn start_android(log: Log) -> Result<bool, Cancelled> {
     if !check_adb(log) {
         return Ok(false);
     }
-    log(if is_running() { "WSA 실행 중. 연결 중…".into() } else { "WSA 시작 중…".into() });
+    log(if is_running() { tr!("WSA 실행 중. 연결 중…", "WSA is running. Connecting…").into() } else { tr!("WSA 시작 중…", "Starting WSA…").into() });
     if !wait_boot(log, true)? {
-        log("Android가 시작되지 않았습니다. 개발자 모드가 켜져 있나요? (WSA-Next.exe developer-mode on)".into());
+        log(tr!(
+            "Android가 시작되지 않았습니다. 개발자 모드가 켜져 있나요? (WSA-Next.exe developer-mode on)",
+            "Android did not start. Is developer mode on? (WSA-Next.exe developer-mode on)"
+        )
+        .into());
         return Ok(false);
     }
-    log("Android 준비됨.".into());
+    log(tr!("Android 준비됨.", "Android is ready.").into());
     Ok(true)
 }
 
@@ -506,11 +579,11 @@ pub fn start_game(four_cores: bool, audio_boost: bool, log: Log) -> Result<bool,
         let now = shell(15, CPU_COUNT)?;
         if now.out() != CORES.to_string() {
             match cpuinfo_file() {
-                Err(e) => log(format!("cpuinfo 파일을 만들 수 없습니다: {e}")),
+                Err(e) => log(trf!("cpuinfo 파일을 만들 수 없습니다: {e}", "Cannot create the cpuinfo file: {e}")),
                 Ok(src) => {
-                    log("4코어 cpuinfo 적용 중 (adb root)…".into());
+                    log(tr!("4코어 cpuinfo 적용 중 (adb root)…", "Applying the 4-core cpuinfo (adb root)…").into());
                     if !root(true, log)? {
-                        log("root 후 adb가 돌아오지 않았습니다.".into());
+                        log(tr!("root 후 adb가 돌아오지 않았습니다.", "adb did not come back after root.").into());
                         return Ok(false);
                     }
                     let remote = format!("/data/local/tmp/cpuinfo.arm64.{CORES}.txt");
@@ -529,9 +602,9 @@ pub fn start_game(four_cores: bool, audio_boost: bool, log: Log) -> Result<bool,
         }
     }
     let count = shell(15, CPU_COUNT)?;
-    log(format!("ARM cpuinfo 프로세서 수: {}", count.out()));
+    log(trf!("ARM cpuinfo 프로세서 수: {}", "ARM cpuinfo processors: {}", count.out()));
 
-    log("게임 시작…".into());
+    log(tr!("게임 시작…", "Starting the game…").into());
     let start = shell(30, &format!("am start -n {ACTIVITY}"))?;
     if start.all().to_lowercase().contains("error") {
         log(start.all());
@@ -552,7 +625,7 @@ pub fn start_game(four_cores: bool, audio_boost: bool, log: Log) -> Result<bool,
     }
 
     if audio_boost {
-        log("소리 스레드 우선순위 올리는 중 (adb root)…".into());
+        log(tr!("소리 스레드 우선순위 올리는 중 (adb root)…", "Raising the audio thread priority (adb root)…").into());
         if root(true, log)? {
             let script = format!(
                 "p=$(pidof {PACKAGE}); for d in /proc/$p/task/*; do n=$(cat $d/comm 2>/dev/null); \
@@ -567,16 +640,16 @@ pub fn start_game(four_cores: bool, audio_boost: bool, log: Log) -> Result<bool,
                 done = r.stdout.split('\n').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
             }
             log(if done.contains("NativeThread") {
-                format!("소리 스레드 (1 = 실시간): {done}")
+                trf!("소리 스레드 (1 = 실시간): {done}", "Audio threads (1 = real-time): {done}")
             } else {
-                format!("NativeThread 를 60초 안에 찾지 못했습니다. {done}")
+                trf!("NativeThread 를 60초 안에 찾지 못했습니다. {done}", "NativeThread not found within 60 s. {done}")
             });
             root(false, log)?;
         } else {
-            log("root 후 adb가 돌아오지 않았습니다.".into());
+            log(tr!("root 후 adb가 돌아오지 않았습니다.", "adb did not come back after root.").into());
         }
     }
-    log("완료.".into());
+    log(tr!("완료.", "Done.").into());
     Ok(true)
 }
 
@@ -585,23 +658,23 @@ pub fn start_game(four_cores: bool, audio_boost: bool, log: Log) -> Result<bool,
 fn copy_verified(src: &Path, dst_dir: &Path, name: &str, log: Log) -> bool {
     let dst = dst_dir.join(name);
     let Some(want) = sha256(src) else {
-        log(format!("복사할 파일 없음: {}", src.display()));
+        log(trf!("복사할 파일 없음: {}", "File to copy is missing: {}", src.display()));
         return false;
     };
     if sha256(&dst).as_deref() == Some(want.as_str()) {
-        log(format!("{name}: 이미 같음."));
+        log(trf!("{name}: 이미 같음.", "{name}: already the same."));
         return true;
     }
     if let Err(e) = std::fs::copy(src, &dst) {
-        log(format!("{name}: 복사 실패 — {e}"));
+        log(trf!("{name}: 복사 실패 — {e}", "{name}: copy failed: {e}"));
         return false;
     }
     let got = sha256(&dst);
     if got.as_deref() != Some(want.as_str()) {
-        log(format!("{name}: 해시가 다릅니다! ({})", got.unwrap_or_default()));
+        log(trf!("{name}: 해시가 다릅니다! ({})", "{name}: hash mismatch! ({})", got.unwrap_or_default()));
         return false;
     }
-    log(format!("{name}: 복사 및 확인 완료."));
+    log(trf!("{name}: 복사 및 확인 완료.", "{name}: copied and verified."));
     true
 }
 
@@ -609,12 +682,12 @@ fn copy_verified(src: &Path, dst_dir: &Path, name: &str, log: Log) -> bool {
 /// as <name>.orig (once; only when the installed file is not already Oww's).
 pub fn install_fork(fork_dir: &Path, wsa_dir: &Path, backup_dir: &Path, log: Log) -> bool {
     if is_running() {
-        log("WSA가 실행 중이라 설치할 수 없습니다.".into());
+        log(tr!("WSA가 실행 중이라 설치할 수 없습니다.", "Cannot install while WSA is running.").into());
         return false;
     }
     for n in [GLES, EGL] {
         if !fork_dir.join(n).is_file() {
-            log(format!("Oww DLL 없음: {}", fork_dir.join(n).display()));
+            log(trf!("Oww DLL 없음: {}", "Oww DLL missing: {}", fork_dir.join(n).display()));
             return false;
         }
     }
@@ -624,9 +697,9 @@ pub fn install_fork(fork_dir: &Path, wsa_dir: &Path, backup_dir: &Path, log: Log
         if !backup.is_file() && installed.is_file() && sha256(&installed) != sha256(&fork_dir.join(n)) {
             let r = std::fs::create_dir_all(backup_dir).and_then(|_| std::fs::copy(&installed, &backup));
             match r {
-                Ok(_) => log(format!("{n}: WSA-Next 원본 백업 ({})", backup.display())),
+                Ok(_) => log(trf!("{n}: WSA-Next 원본 백업 ({})", "{n}: WSA-Next original backed up ({})", backup.display())),
                 Err(e) => {
-                    log(format!("{n}: 백업 실패 — {e}. 설치를 멈춥니다."));
+                    log(trf!("{n}: 백업 실패 — {e}. 설치를 멈춥니다.", "{n}: backup failed: {e}. Install stopped."));
                     return false;
                 }
             }
@@ -636,19 +709,19 @@ pub fn install_fork(fork_dir: &Path, wsa_dir: &Path, backup_dir: &Path, log: Log
     for n in [GLES, EGL] {
         ok &= copy_verified(&fork_dir.join(n), wsa_dir, n, log);
     }
-    log(if ok { "Oww 설치 완료.".into() } else { "Oww 설치 중 문제가 있었습니다.".into() });
+    log(if ok { tr!("Oww 설치 완료.", "Oww installed.").into() } else { tr!("Oww 설치 중 문제가 있었습니다.", "There were problems installing Oww.").into() });
     ok
 }
 
 pub fn restore_original(wsa_dir: &Path, backup_dir: &Path, log: Log) -> bool {
     if is_running() {
-        log("WSA가 실행 중이라 복원할 수 없습니다.".into());
+        log(tr!("WSA가 실행 중이라 복원할 수 없습니다.", "Cannot restore while WSA is running.").into());
         return false;
     }
     let orig = |n: &str| backup_dir.join(format!("{n}.orig"));
     for n in [GLES, EGL] {
         if !orig(n).is_file() {
-            log(format!("백업 없음: {}", orig(n).display()));
+            log(trf!("백업 없음: {}", "Backup missing: {}", orig(n).display()));
             return false;
         }
     }
@@ -656,10 +729,11 @@ pub fn restore_original(wsa_dir: &Path, backup_dir: &Path, log: Log) -> bool {
     for n in [GLES, EGL] {
         ok &= copy_verified(&orig(n), wsa_dir, n, log);
     }
-    // gfxstream_backend.dll: the installer never changes it, so a backup exists only on the dev PC.
+    // gfxstream_backend.dll: Oww never changes it, so a backup exists only if one was made by hand
+    // (older builds).
     if orig(GFX).is_file() {
         ok &= copy_verified(&orig(GFX), wsa_dir, GFX, log);
     }
-    log(if ok { "WSA-Next 원본으로 복원 완료.".into() } else { "복원 중 문제가 있었습니다.".into() });
+    log(if ok { tr!("WSA-Next 원본으로 복원 완료.", "Restored the WSA-Next original.").into() } else { tr!("복원 중 문제가 있었습니다.", "There were problems restoring.").into() });
     ok
 }

@@ -7,7 +7,7 @@
 namespace WN::Config {
 
 inline constexpr wchar_t kAppTitle[] = L"WSA-Next";
-// mugimido fork: a private single-game build. It serves the bridges without the publisher
+// Overflow Warning fork: a single-game build. It serves the bridges without the publisher
 // signature, never updates itself from upstream, and opens kForkGame by default.
 inline constexpr bool kFork = true;
 inline constexpr wchar_t kForkGame[] = L"com.zy.wqmt.global";

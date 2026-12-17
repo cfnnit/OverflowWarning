@@ -1,4 +1,4 @@
-From: mugimido fork
+From: Overflow Warning (Oww)
 Subject: [PATCH] Disk blob cache, guest ASTC, multithreaded ASTC decode, perf trace
 
 Apply after the four WSA-Next ANGLE patches (context-switch-rebind, vulkan-d3d11-interop,
@@ -13,6 +13,9 @@ context-init-errors, egl-trace). Builds only for AVX2 hosts (astcenc is compiled
 * WsaTextureCache: decoded ASTC images of >= 1024x1024 kept in %LOCALAPPDATA%\WSA-Next\angle-texture-cache\v1
   (per decoder, LRU, texture_cache_max_mb default 8192).
 * mugimido.ini (%LOCALAPPDATA%\WSA-Next) read once; environment variables override it.
+* cache_dir / ANGLE_WSA_CACHE_DIR: other parent folder for angle-blob-cache and angle-texture-cache
+  (absolute UTF-8 path, at most 160 UTF-16 chars; unusable = %LOCALAPPDATA%\WSA-Next, counted as
+  cache_dir_fallback in the trace).
 * WsaPerfTrace: per-second timings of decode/upload/compile/lock when %LOCALAPPDATA%\WSA-Next\angle-trace exists.
 
 diff --git a/src/image_util/AstcDecompressor.cpp b/src/image_util/AstcDecompressor.cpp
@@ -306,10 +309,10 @@ index 427f460c64..4b25d6c05a 100644
 +
  }  // namespace angle
 diff --git a/src/libANGLE/BlobCache.cpp b/src/libANGLE/BlobCache.cpp
-index b2f78073bb..4ee5c8068c 100644
+index b2f78073bb..0249092390 100644
 --- a/src/libANGLE/BlobCache.cpp
 +++ b/src/libANGLE/BlobCache.cpp
-@@ -14,6 +14,349 @@
+@@ -14,6 +14,375 @@
  #include "libANGLE/histogram_macros.h"
  #include "platform/PlatformMethods.h"
  
@@ -345,7 +348,8 @@ index b2f78073bb..4ee5c8068c 100644
 +// ANGLE build live in another version directory, which is deleted at start.
 +// Not used for putApplication()'s direct callers (Vulkan pipeline-cache chunks are rewritten
 +// under the same keys). Off with ANGLE_WSA_DISK_CACHE=0. Directory: ANGLE_WSA_DISK_CACHE_DIR,
-+// else %LOCALAPPDATA%\WSA-Next\angle-blob-cache, one subdirectory per ANGLE program version.
++// else <cache_dir or %LOCALAPPDATA%\WSA-Next>\angle-blob-cache, one subdirectory per ANGLE
++// program version.
 +#if defined(ANGLE_PLATFORM_WINDOWS)
 +class WsaDiskBlobCache final : angle::NonCopyable
 +{
@@ -455,24 +459,29 @@ index b2f78073bb..4ee5c8068c 100644
 +        {
 +            return;
 +        }
-+        std::string root = angle::GetEnvironmentVar("ANGLE_WSA_DISK_CACHE_DIR");
-+        if (root.empty())
-+        {
-+            const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
-+            if (base.empty())
-+            {
-+                return;
-+            }
-+            root = base + "\\WSA-Next\\angle-blob-cache";
-+        }
 +        const std::string version = "v" + HexOf(reinterpret_cast<const uint8_t *>(
 +                                                   angle::GetANGLEShaderProgramVersion()),
 +                                               static_cast<size_t>(std::min(
 +                                                   8, angle::GetANGLEShaderProgramVersionHashSize())));
-+        const std::string dir = root + "\\" + version;
-+        if (!(angle::IsDirectory(dir.c_str()) || angle::CreateDirectories(dir)))
++        std::string root = angle::GetEnvironmentVar("ANGLE_WSA_DISK_CACHE_DIR");
++        std::string dir;
++        if (!root.empty())
 +        {
-+            return;
++            dir = root + "\\" + version;
++            if (!(angle::IsDirectory(dir.c_str()) || angle::CreateDirectories(dir)))
++            {
++                return;
++            }
++        }
++        else
++        {
++            // <cache_dir or %LOCALAPPDATA%\WSA-Next>\angle-blob-cache\<version>
++            dir = angle::wsa_config::CacheFolder(("angle-blob-cache\\" + version).c_str());
++            if (dir.empty())
++            {
++                return;
++            }
++            root = dir.substr(0, dir.size() - version.size() - 1);
 +        }
 +        mRootW    = angle::Widen(root);
 +        mVersionW = angle::Widen(version);
@@ -538,8 +547,11 @@ index b2f78073bb..4ee5c8068c 100644
 +        }
 +        do
 +        {
++            // Only real version folders ("v" + hex): never a junction or symlinked folder, whose
++            // target may lie outside the cache, and never a folder matched by its 8.3 short name.
 +            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-+                mVersionW != found.cFileName)
++                (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
++                IsVersionName(found.cFileName) && mVersionW != found.cFileName)
 +            {
 +                const std::wstring other = mRootW + L"\\" + found.cFileName;
 +                DeleteMatching(other, L"*");
@@ -547,6 +559,23 @@ index b2f78073bb..4ee5c8068c 100644
 +            }
 +        } while (FindNextFileW(find, &found));
 +        FindClose(find);
++    }
++
++    static bool IsVersionName(const wchar_t *name)
++    {
++        if (name[0] != L'v' || name[1] == L'\0')
++        {
++            return false;
++        }
++        for (const wchar_t *at = name + 1; *at != L'\0'; ++at)
++        {
++            if (!((*at >= L'0' && *at <= L'9') || (*at >= L'a' && *at <= L'f') ||
++                  (*at >= L'A' && *at <= L'F')))
++            {
++                return false;
++            }
++        }
++        return true;
 +    }
 +
 +    static void DeleteMatching(const std::wstring &dir, const wchar_t *pattern)
@@ -659,7 +688,7 @@ index b2f78073bb..4ee5c8068c 100644
  namespace egl
  {
  BlobCache::BlobCache(size_t maxCacheSizeBytes)
-@@ -26,6 +369,7 @@ void BlobCache::put(const gl::Context *context,
+@@ -26,6 +395,7 @@ void BlobCache::put(const gl::Context *context,
                      const BlobCache::Key &key,
                      angle::MemoryBuffer &&value)
  {
@@ -667,7 +696,7 @@ index b2f78073bb..4ee5c8068c 100644
      if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
      {
          putApplication(context, key, value);
-@@ -90,53 +434,97 @@ bool BlobCache::get(const gl::Context *context,
+@@ -90,53 +460,97 @@ bool BlobCache::get(const gl::Context *context,
      // Look into the application's cache, if there is such a cache
      if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
      {
@@ -799,7 +828,7 @@ index b2f78073bb..4ee5c8068c 100644
  
  bool BlobCache::getAt(size_t index, const BlobCache::Key **keyOut, BlobCache::Value *valueOut)
  {
-@@ -181,6 +569,8 @@ BlobCache::GetAndDecompressResult BlobCache::getAndDecompress(
+@@ -181,6 +595,8 @@ BlobCache::GetAndDecompressResult BlobCache::getAndDecompress(
  
  void BlobCache::remove(const BlobCache::Key &key)
  {
@@ -932,7 +961,7 @@ index cec3d51c91..287d78ca33 100644
 +AstcDecompressFn gGfxstreamAstcDecompress = nullptr;
 +
 +// WSA-Next (mugimido fork): decode with ANGLE's astcenc on more threads instead of gfxstream's
-+// two (ANGLE_WSA_ASTC_THREADS, default 4: the four physical cores; helpers run below normal
++// two (ANGLE_WSA_ASTC_THREADS, default 4; helpers run below normal
 +// priority). ANGLE_WSA_ASTC_DECODER=gfxstream keeps gfxstream's decoder.
 +// ANGLE's astcenc (5.x) decodes to 8 bits the way GPUs do (the 16-bit value truncated), where
 +// gfxstream's older astcenc rounds, so texels may differ by 1 of 255; nothing else may differ.
@@ -1123,10 +1152,10 @@ index cec3d51c91..287d78ca33 100644
          {
 diff --git a/src/libANGLE/WsaPerfTrace.cpp b/src/libANGLE/WsaPerfTrace.cpp
 new file mode 100644
-index 0000000000..9364409acd
+index 0000000000..961148001b
 --- /dev/null
 +++ b/src/libANGLE/WsaPerfTrace.cpp
-@@ -0,0 +1,336 @@
+@@ -0,0 +1,519 @@
 +//
 +// WSA-Next (mugimido fork): see WsaPerfTrace.h.
 +//
@@ -1135,6 +1164,7 @@ index 0000000000..9364409acd
 +
 +#include <algorithm>
 +#include <atomic>
++#include <cctype>
 +#include <cstdio>
 +#include <map>
 +#include <mutex>
@@ -1163,7 +1193,7 @@ index 0000000000..9364409acd
 +constexpr size_t kCount           = static_cast<size_t>(Cat::Count);
 +constexpr const char *kNames[kCount] = {
 +    "astc_decode", "compressed_upload", "tex_upload", "tex_storage", "shader_compile",
-+    "program_link", "status_query", "program_binary", "flush", "finish", "lock_wait", "astc_verify_ok", "astc_verify_bad", "texture_cache_read"};
++    "program_link", "status_query", "program_binary", "flush", "finish", "lock_wait", "astc_verify_ok", "astc_verify_bad", "texture_cache_read", "cache_dir_fallback"};
 +constexpr double kSlowMs        = 50.0;
 +constexpr size_t kMaxSlowPerSec = 2000;
 +
@@ -1371,10 +1401,31 @@ index 0000000000..9364409acd
 +        {
 +            return values;
 +        }
-+        char line[512];
-+        while (fgets(line, sizeof(line), fp) != nullptr)
++        char chunk[512];
++        std::string pending;
++        bool firstLine = true;
++        // Whole lines of any length (a cache_dir path in UTF-8 Korean can pass 512 bytes).
++        while (fgets(chunk, sizeof(chunk), fp) != nullptr)
 +        {
-+            std::string text(line);
++            pending += chunk;
++            if (!pending.empty() && pending.back() != '\n')
++            {
++                const int next = fgetc(fp);
++                if (next != EOF)
++                {
++                    ungetc(next, fp);
++                    continue;  // the rest of this line comes with the next fgets
++                }
++            }
++            std::string text;
++            text.swap(pending);
++            // The UTF-8 byte order mark, only as a whole at the start of the file: trimming its
++            // bytes one by one would also cut the last byte of characters such as U+AC3B.
++            if (firstLine && text.compare(0, 3, "\xEF\xBB\xBF") == 0)
++            {
++                text.erase(0, 3);
++            }
++            firstLine = false;
 +            const size_t hash = text.find('#');
 +            if (hash != std::string::npos)
 +            {
@@ -1386,7 +1437,7 @@ index 0000000000..9364409acd
 +                continue;
 +            }
 +            auto trim = [](std::string v) {
-+                const char *ws = " \t\r\n\xEF\xBB\xBF";
++                const char *ws = " \t\r\n";
 +                const size_t b = v.find_first_not_of(ws);
 +                if (b == std::string::npos)
 +                {
@@ -1459,16 +1510,177 @@ index 0000000000..9364409acd
 +    const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
 +    return base.empty() ? std::string() : base + "\\WSA-Next\\" + name;
 +}
++
++#if defined(ANGLE_PLATFORM_WINDOWS)
++namespace
++{
++bool IsFolderW(const std::wstring &path)
++{
++    const DWORD attributes = GetFileAttributesW(path.c_str());
++    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
++}
++
++void CreateFolderW(const std::wstring &path)
++{
++    if (path.empty() || IsFolderW(path))
++    {
++        return;
++    }
++    const size_t slash = path.find_last_of(L"\\/");
++    if (slash != std::wstring::npos && slash > 0)
++    {
++        CreateFolderW(path.substr(0, slash));  // a failure here shows in the check below
++    }
++    CreateDirectoryW(path.c_str(), nullptr);
++}
++
++// Strict UTF-8 check: angle::Widen would turn a stray byte into U+FFFD and name a folder after it.
++bool IsUtf8(const std::string &text)
++{
++    return text.empty() ||
++           MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
++                               static_cast<int>(text.size()), nullptr, 0) > 0;
++}
++
++bool IsAbsolute(const std::string &path)
++{
++    const auto isSlash = [](char ch) { return ch == '\\' || ch == '/'; };
++    const bool drive   = path.size() >= 3 && isalpha(static_cast<unsigned char>(path[0])) &&
++                       path[1] == ':' && isSlash(path[2]);
++    const bool unc = path.size() >= 3 && isSlash(path[0]) && isSlash(path[1]) && !isSlash(path[2]);
++    return drive || unc;
++}
++
++// No \\?\ prefixes are used, so every cache file path must stay under MAX_PATH (259 UTF-16
++// characters). The longest is a blob cache temp file, <root>\angle-blob-cache\v<16 hex>\<40 hex>
++// .bin.tmp = root + 84; a texture cache temp file is root + 64. 160 leaves a margin. A longer root
++// would create its folders but fail every file write, so it is treated as unusable instead.
++constexpr size_t kMaxCacheRootChars = 160;
++
++bool FitsCacheRootLength(const std::string &root)
++{
++    return IsUtf8(root) && angle::Widen(root).size() <= kMaxCacheRootChars;
++}
++}  // namespace
++#endif  // defined(ANGLE_PLATFORM_WINDOWS)
++
++bool CreateFolder(const std::string &path)
++{
++#if defined(ANGLE_PLATFORM_WINDOWS)
++    if (path.empty() || !IsUtf8(path))
++    {
++        return false;
++    }
++    const std::wstring wide = angle::Widen(path);
++    CreateFolderW(wide);
++    return IsFolderW(wide);
++#else
++    return !path.empty() && (angle::IsDirectory(path.c_str()) || angle::CreateDirectories(path));
++#endif
++}
++
++namespace
++{
++std::string DefaultCacheRoot()
++{
++    const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
++    return base.empty() ? std::string() : base + "\\WSA-Next";
++}
++
++std::string TrimSpace(const std::string &value)
++{
++    const char *ws = " \t\r\n";
++    const size_t b = value.find_first_not_of(ws);
++    return b == std::string::npos ? std::string()
++                                  : value.substr(b, value.find_last_not_of(ws) - b + 1);
++}
++
++// The configured cache_dir with surrounding whitespace removed (trailing separators kept, so
++// "D:\" and the drive-relative "D:" stay distinguishable); empty if not set. A whitespace-only
++// ANGLE_WSA_CACHE_DIR counts as unset and does not hide the ini value.
++const std::string &ConfiguredCacheRoot()
++{
++    static const std::string *configured = [] {
++        std::string value = TrimSpace(angle::GetEnvironmentVar("ANGLE_WSA_CACHE_DIR"));
++        if (value.empty())
++        {
++            value = TrimSpace(Get("cache_dir", nullptr, ""));
++        }
++        return new std::string(value);
++    }();
++    return *configured;
++}
++
++void NoteCacheDirFallback()
++{
++    if (wsa_perf::Enabled())
++    {
++        wsa_perf::Record(wsa_perf::Cat::CacheDirFallback, wsa_perf::Now(), 0, 0, 0);
++    }
++}
++}  // namespace
++
++std::string CacheRoot()
++{
++    static const std::string *root = [] {
++        const std::string &configured = ConfiguredCacheRoot();
++        if (configured.empty())
++        {
++            return new std::string(DefaultCacheRoot());
++        }
++        std::string stripped = configured;
++        while (!stripped.empty() && (stripped.back() == '\\' || stripped.back() == '/'))
++        {
++            stripped.pop_back();
++        }
++#if defined(ANGLE_PLATFORM_WINDOWS)
++        // Absolute is decided on the value as written: "D:\" is the drive root, "D:" is relative.
++        // "D:\" becomes "D:" above; check and create it as "D:\".
++        const std::string check =
++            stripped.size() == 2 && stripped[1] == ':' ? stripped + "\\" : stripped;
++        if (IsAbsolute(configured) && FitsCacheRootLength(stripped) && CreateFolder(check))
++#else
++        if (!stripped.empty() && CreateFolder(stripped))
++#endif
++        {
++            return new std::string(stripped);
++        }
++        NoteCacheDirFallback();
++        return new std::string(DefaultCacheRoot());
++    }();
++    return *root;
++}
++
++std::string CacheFolder(const char *name)
++{
++    const std::string root = CacheRoot();
++    if (!root.empty())
++    {
++        const std::string path = root + "\\" + name;
++        if (CreateFolder(path))
++        {
++            return path;
++        }
++    }
++    const std::string fallback = DefaultCacheRoot();
++    if (fallback.empty() || fallback == root)
++    {
++        return std::string();
++    }
++    NoteCacheDirFallback();
++    const std::string path = fallback + "\\" + name;
++    return CreateFolder(path) ? path : std::string();
++}
 +}  // namespace wsa_config
 +}  // namespace angle
 +
 +#pragma clang diagnostic pop
 diff --git a/src/libANGLE/WsaPerfTrace.h b/src/libANGLE/WsaPerfTrace.h
 new file mode 100644
-index 0000000000..f6615a8766
+index 0000000000..64021cfe98
 --- /dev/null
 +++ b/src/libANGLE/WsaPerfTrace.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,119 @@
 +//
 +// WSA-Next (mugimido fork): where the time goes when WSA's gfxstream feeds a guest app to ANGLE.
 +//
@@ -1507,6 +1719,7 @@ index 0000000000..f6615a8766
 +    AstcVerifyOk,         // the fork's ASTC decoder matched gfxstream's on an image
 +    AstcVerifyBad,        // ... and did not: back to gfxstream's decoder
 +    TextureCacheRead,     // a decoded ASTC image read from the texture cache instead of decoding
++    CacheDirFallback,     // cache_dir unusable: a cache went to %LOCALAPPDATA%\WSA-Next instead
 +    Count,
 +};
 +
@@ -1562,6 +1775,18 @@ index 0000000000..f6615a8766
 +bool GetBool(const char *key, const char *envName, bool defaultValue);
 +int64_t GetInt(const char *key, const char *envName, int64_t defaultValue);
 +std::string FolderPath(const char *name);  // %LOCALAPPDATA%\WSA-Next\<name>
++
++// Root of the caches: cache_dir (ANGLE_WSA_CACHE_DIR), an absolute UTF-8 folder path of at most
++// 160 UTF-16 characters, trimmed and without a trailing \ or /; missing or empty =
++// %LOCALAPPDATA%\WSA-Next; unusable (relative, "D:", too long, not creatable) = the same, counted
++// as cache_dir_fallback in the perf trace.
++std::string CacheRoot();
++// <CacheRoot()>\<name>, created if missing. If cache_dir is set but the folder cannot be used,
++// falls back to %LOCALAPPDATA%\WSA-Next\<name> (counted as cache_dir_fallback in the perf trace).
++// Empty if no folder can be used.
++std::string CacheFolder(const char *name);
++// Creates a folder and its missing parents (UTF-8 path, wide-character Windows API).
++bool CreateFolder(const std::string &path);
 +}  // namespace wsa_config
 +}  // namespace angle
 +
@@ -1577,7 +1802,7 @@ index 0000000000..f6615a8766
 +#endif  // LIBANGLE_WSAPERFTRACE_H_
 diff --git a/src/libANGLE/WsaTextureCache.cpp b/src/libANGLE/WsaTextureCache.cpp
 new file mode 100644
-index 0000000000..084bc12bda
+index 0000000000..bdd7db40e7
 --- /dev/null
 +++ b/src/libANGLE/WsaTextureCache.cpp
 @@ -0,0 +1,477 @@
@@ -1740,8 +1965,8 @@ index 0000000000..084bc12bda
 +        {
 +            return;
 +        }
-+        const std::string dir = wsa_config::FolderPath("angle-texture-cache\\v1");
-+        if (dir.empty() || !(angle::IsDirectory(dir.c_str()) || angle::CreateDirectories(dir)))
++        const std::string dir = wsa_config::CacheFolder("angle-texture-cache\\v1");
++        if (dir.empty())
 +        {
 +            return;
 +        }
@@ -1819,7 +2044,7 @@ index 0000000000..084bc12bda
 +        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND)
 +        {
 +            // The launcher may have cleared the folder while WSA was running.
-+            angle::CreateDirectories(mDir);
++            wsa_config::CreateFolder(mDir);
 +            h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
 +                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 +        }
@@ -2434,7 +2659,7 @@ index 6a9799e4b0..9181a0a2bc 100644
  
    defines = [ "ASTCENC_DECOMPRESS_ONLY=1" ]
  
-+  # WSA-Next (mugimido fork): built for the AVX2 host it runs on (i7-1165G7). The fork's
++  # WSA-Next (Oww): built for AVX2 hosts. The fork's
 +  # WsaDecompressAstc is only used after a CPUID check for AVX2, F16C and POPCNT; ANGLE's own
 +  # ASTC fallback and inline code shared with these files assume an AVX2 CPU too, so this build
 +  # of libGLESv2.dll is for AVX2 hosts only.

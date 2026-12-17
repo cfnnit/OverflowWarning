@@ -1,6 +1,6 @@
 [package]
 name = "overflow-warning"
-version = "1.0.0"
+version = "1.0.1"
 description = "Overflow Warning - launcher for Path to Nowhere on WSA-Next"
 edition = "2024"
 
@@ -18,7 +18,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-windows-sys = { version = "0.101.0", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Services", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Registry"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Services", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_Globalization"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]

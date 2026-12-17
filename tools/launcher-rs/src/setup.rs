@@ -85,7 +85,7 @@ pub fn check(fork_dir: &Path, with_game: bool) -> Result<SetupState, Cancelled> 
     paths::refresh_wsa_dir();
     let (_, from_pkg) = paths::wsa_dir_cached().unwrap_or((PathBuf::new(), false));
     let oww_available = fork_dir.join(GLES).is_file() && fork_dir.join(EGL).is_file();
-    let oww = oww_available && wsa::dll_state(GLES, fork_dir) == wsa::FORK && wsa::dll_state(EGL, fork_dir) == wsa::FORK;
+    let oww = oww_available && wsa::dll_state(GLES, fork_dir) == wsa::DllState::Oww && wsa::dll_state(EGL, fork_dir) == wsa::DllState::Oww;
     Ok(SetupState {
         self_installed: is_self_installed(),
         wsa_package: from_pkg,
@@ -112,7 +112,7 @@ pub fn open_play_store(log: &dyn Fn(String)) -> Result<(), Cancelled> {
     if r.all().to_lowercase().contains("error") {
         log(r.all());
     } else {
-        log("Play 스토어를 열었습니다. 설치가 끝나면 「다시 확인」을 누르세요.".into());
+        log(tr!("Play 스토어를 열었습니다. 설치가 끝나면 「다시 확인」을 누르세요.", "Opened the Play Store. When the install is done, press \"Check again\".").into());
     }
     Ok(())
 }
@@ -120,10 +120,14 @@ pub fn open_play_store(log: &dyn Fn(String)) -> Result<(), Cancelled> {
 pub fn register(log: &dyn Fn(String)) -> Result<(), Cancelled> {
     let exe = paths::wsa_next_exe();
     if !exe.is_file() {
-        log("WSA-Next.exe 가 없습니다.".into());
+        log(tr!("WSA-Next.exe 가 없습니다.", "WSA-Next.exe is missing.").into());
         return Ok(());
     }
-    log("기기 ID를 복사하고 Google 페이지를 여는 중… (Android가 꺼져 있으면 먼저 켭니다)".into());
+    log(tr!(
+        "기기 ID를 복사하고 Google 페이지를 여는 중… (Android가 꺼져 있으면 먼저 켭니다)",
+        "Copying the device ID and opening the Google page… (starts Android first if it is off)"
+    )
+    .into());
     match proc::run(&exe, &["register"], Duration::from_secs(240), false) {
         Ok(r) => {
             for l in r.all().lines().filter(|l| !l.trim().is_empty()).take(6) {
@@ -145,7 +149,7 @@ pub fn developer_mode_on(log: &dyn Fn(String)) -> Result<(), Cancelled> {
     match proc::run(&exe, &["developer-mode", "on"], Duration::from_secs(60), true) {
         Ok(r) => {
             let out = r.all();
-            log(if out.is_empty() { "개발자 모드를 켰습니다.".into() } else { out });
+            log(if out.is_empty() { tr!("개발자 모드를 켰습니다.", "Developer mode is on.").into() } else { out });
         }
         Err(e) => {
             if proc::cancelled() {
@@ -184,7 +188,7 @@ pub fn extract_platform_tools(zip_bytes: &[u8], dest: &Path) -> Result<usize, St
         n += 1;
     }
     if n == 0 {
-        return Err("zip 안에 platform-tools 가 없습니다.".into());
+        return Err(tr!("zip 안에 platform-tools 가 없습니다.", "The zip has no platform-tools folder.").into());
     }
     Ok(n)
 }
@@ -192,12 +196,12 @@ pub fn extract_platform_tools(zip_bytes: &[u8], dest: &Path) -> Result<usize, St
 #[allow(deprecated)]
 pub fn download_adb(progress: &dyn Fn(f32), log: &dyn Fn(String)) -> Result<(), Cancelled> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    log("Google platform-tools 내려받는 중… (dl.google.com)".into());
+    log(tr!("Google platform-tools 내려받는 중… (dl.google.com)", "Downloading Google platform-tools… (dl.google.com)").into());
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(300))).build().into();
     let mut resp = match agent.get(PLATFORM_TOOLS_URL).header("User-Agent", "overflow-warning").call() {
         Ok(r) => r,
         Err(e) => {
-            log(format!("내려받기 실패: {e}"));
+            log(trf!("내려받기 실패: {e}", "Download failed: {e}"));
             return Ok(());
         }
     };
@@ -212,7 +216,7 @@ pub fn download_adb(progress: &dyn Fn(f32), log: &dyn Fn(String)) -> Result<(), 
         let n = match reader.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
-                log(format!("내려받기 실패: {e}"));
+                log(trf!("내려받기 실패: {e}", "Download failed: {e}"));
                 return Ok(());
             }
         };
@@ -221,7 +225,7 @@ pub fn download_adb(progress: &dyn Fn(f32), log: &dyn Fn(String)) -> Result<(), 
         }
         data.extend_from_slice(&buf[..n]);
         if data.len() > 128 << 20 {
-            log("내려받기 실패: 파일이 너무 큽니다.".into());
+            log(tr!("내려받기 실패: 파일이 너무 큽니다.", "Download failed: the file is too large.").into());
             return Ok(());
         }
         if let Some(t) = total {
@@ -230,8 +234,8 @@ pub fn download_adb(progress: &dyn Fn(f32), log: &dyn Fn(String)) -> Result<(), 
     }
     progress(1.0);
     match extract_platform_tools(&data, &paths::app_dir()) {
-        Ok(n) => log(format!("adb 준비 완료 ({}개 파일, {}).", n, paths::app_dir().join("platform-tools").display())),
-        Err(e) => log(format!("압축 풀기 실패: {e}")),
+        Ok(n) => log(trf!("adb 준비 완료 ({}개 파일, {}).", "adb is ready ({} files, {}).", n, paths::app_dir().join("platform-tools").display())),
+        Err(e) => log(trf!("압축 풀기 실패: {e}", "Extracting failed: {e}")),
     }
     Ok(())
 }
@@ -260,29 +264,41 @@ fn powershell() -> PathBuf {
 /// Copies this exe (+ the bundled dll folder) to %LOCALAPPDATA%\Mugimido and creates the shortcuts.
 /// Returns the installed exe path.
 pub fn self_install(log: &dyn Fn(String)) -> Result<PathBuf, String> {
-    let src = current_exe().ok_or("실행 파일 경로를 알 수 없습니다.")?;
+    let src = current_exe().ok_or(tr!("실행 파일 경로를 알 수 없습니다.", "The path of this exe is unknown."))?;
     let app = paths::app_dir();
     let dst = installed_exe();
     std::fs::create_dir_all(&app).map_err(|e| e.to_string())?;
     if !same_path(&src, &dst) {
-        std::fs::copy(&src, &dst).map_err(|e| format!("{} 복사 실패: {e} (이미 실행 중이면 닫고 다시 하세요)", dst.display()))?;
-        log(format!("런처 복사: {}", dst.display()));
+        std::fs::copy(&src, &dst).map_err(|e| {
+            trf!(
+                "{} 복사 실패: {e} (이미 실행 중이면 닫고 다시 하세요)",
+                "Copying {} failed: {e} (if it is already running, close it and try again)",
+                dst.display()
+            )
+        })?;
+        log(trf!("런처 복사: {}", "Launcher copied: {}", dst.display()));
     }
     if let Some(dll) = bundled_dll_dir() {
         let to = app.join("dll");
         std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
         for n in [GLES, EGL] {
-            std::fs::copy(dll.join(n), to.join(n)).map_err(|e| format!("{n} 복사 실패: {e}"))?;
+            std::fs::copy(dll.join(n), to.join(n)).map_err(|e| trf!("{n} 복사 실패: {e}", "Copying {n} failed: {e}"))?;
         }
-        log(format!("Oww DLL 복사: {}", to.display()));
+        log(trf!("Oww DLL 복사: {}", "Oww DLLs copied: {}", to.display()));
     }
     let script = std::env::temp_dir().join("overflow-warning-shortcuts.ps1");
     std::fs::write(&script, SHORTCUT_PS1).map_err(|e| e.to_string())?;
     let (s, d) = (script.to_string_lossy().to_string(), dst.to_string_lossy().to_string());
     match proc::run(&powershell(), &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &s, &d], Duration::from_secs(30), true) {
-        Ok(r) if r.code == 0 => log("바탕 화면과 시작 메뉴에 「Overflow Warning」 바로가기를 만들었습니다.".into()),
-        Ok(r) => log(format!("바로가기를 만들지 못했습니다: {}", r.all())),
-        Err(e) => log(format!("바로가기를 만들지 못했습니다: {e}")),
+        Ok(r) if r.code == 0 => log(
+            tr!(
+                "바탕 화면과 시작 메뉴에 「Overflow Warning」 바로가기를 만들었습니다.",
+                "Created \"Overflow Warning\" shortcuts on the desktop and in the Start menu."
+            )
+            .into(),
+        ),
+        Ok(r) => log(trf!("바로가기를 만들지 못했습니다: {}", "Could not create the shortcuts: {}", r.all())),
+        Err(e) => log(trf!("바로가기를 만들지 못했습니다: {e}", "Could not create the shortcuts: {e}")),
     }
     let _ = std::fs::remove_file(&script);
     Ok(dst)
@@ -312,7 +328,7 @@ pub fn run_elevated(args: &[String]) -> Result<u32, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    let exe = current_exe().ok_or("실행 파일 경로를 알 수 없습니다.")?;
+    let exe = current_exe().ok_or(tr!("실행 파일 경로를 알 수 없습니다.", "The path of this exe is unknown."))?;
     let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let verb = w("runas");
     let file = w(&exe.to_string_lossy());
@@ -328,9 +344,9 @@ pub fn run_elevated(args: &[String]) -> Result<u32, String> {
         if ShellExecuteExW(&mut sei) == 0 || sei.hProcess.is_null() {
             let err = std::io::Error::last_os_error();
             return Err(if err.raw_os_error() == Some(1223) {
-                "관리자 권한 요청이 취소되었습니다.".into()
+                tr!("관리자 권한 요청이 취소되었습니다.", "The administrator request was cancelled.").into()
             } else {
-                format!("관리자 권한으로 실행하지 못했습니다: {err}")
+                trf!("관리자 권한으로 실행하지 못했습니다: {err}", "Could not run as administrator: {err}")
             });
         }
         loop {
@@ -375,6 +391,14 @@ pub fn cli(args: &[String]) -> Option<i32> {
 pub fn dll_op(install: bool, fork_dir: &Path, log: &dyn Fn(String)) {
     let wsa_dir = paths::wsa_dir();
     let backup = paths::backup_dir();
+    if !wsa_dir.is_absolute() || !wsa_dir.is_dir() {
+        log(trf!(
+            "WSA 패키지 폴더를 찾지 못했습니다 ({}). WSA-Next 를 먼저 설치하세요.",
+            "WSA package folder not found ({}). Install WSA-Next first.",
+            paths::wsa_dir_text(&wsa_dir)
+        ));
+        return;
+    }
     if writable(&wsa_dir) {
         if install {
             wsa::install_fork(fork_dir, &wsa_dir, &backup, log);
@@ -383,7 +407,11 @@ pub fn dll_op(install: bool, fork_dir: &Path, log: &dyn Fn(String)) {
         }
         return;
     }
-    log(format!("{} 에 쓰려면 관리자 권한이 필요합니다. 확인 창에서 「예」를 누르세요.", wsa_dir.display()));
+    log(trf!(
+        "{} 에 쓰려면 관리자 권한이 필요합니다. 확인 창에서 「예」를 누르세요.",
+        "Writing to {} needs administrator rights. Press \"Yes\" in the prompt.",
+        wsa_dir.display()
+    ));
     let logfile = std::env::temp_dir().join(format!("overflow-warning-{}.log", std::process::id()));
     let _ = std::fs::remove_file(&logfile);
     let s = |p: &Path| p.to_string_lossy().to_string();
@@ -392,6 +420,8 @@ pub fn dll_op(install: bool, fork_dir: &Path, log: &dyn Fn(String)) {
         args.push(s(fork_dir));
     }
     args.extend([s(&wsa_dir), s(&backup), s(&logfile)]);
+    // the helper writes its log lines in the launcher's language
+    args.extend(["--lang".to_string(), crate::i18n::current_key().to_string()]);
     let r = run_elevated(&args);
     if let Ok(text) = std::fs::read_to_string(&logfile) {
         for l in text.lines().filter(|l| !l.trim().is_empty()) {
@@ -401,7 +431,7 @@ pub fn dll_op(install: bool, fork_dir: &Path, log: &dyn Fn(String)) {
     let _ = std::fs::remove_file(&logfile);
     match r {
         Ok(0) => {}
-        Ok(code) => log(format!("관리자 작업이 실패했습니다 (코드 {code}).")),
+        Ok(code) => log(trf!("관리자 작업이 실패했습니다 (코드 {code}).", "The administrator task failed (code {code}).")),
         Err(e) => log(e),
     }
 }
