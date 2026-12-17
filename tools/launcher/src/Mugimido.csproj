@@ -18,4 +18,9 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- offscreen screenshot harness (not shipped) -->
+    <InternalsVisibleTo Include="ScreenHarness" />
+  </ItemGroup>
+
 </Project>

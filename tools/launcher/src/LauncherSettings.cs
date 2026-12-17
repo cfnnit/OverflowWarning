@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 
 namespace Mugimido;
 
@@ -8,6 +8,8 @@ internal sealed class LauncherSettings
     public string ForkDllFolder { get; set; } = Paths.DefaultForkDir;
     public bool FourCores { get; set; } = true;  // measured: battle fps 23.7 -> 39.0 (2026-12-17)
     public bool AudioPriority { get; set; } = true;
+    /// <summary>Optional picture behind the main view (path only; the file is not copied). Null = none.</summary>
+    public string? BackgroundImage { get; set; }
 
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 

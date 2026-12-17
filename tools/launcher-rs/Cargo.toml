@@ -1,0 +1,32 @@
+[package]
+name = "overflow-warning"
+version = "1.0.0"
+description = "Overflow Warning - launcher for Path to Nowhere on WSA-Next"
+edition = "2024"
+
+[[bin]]
+name = "OverflowWarning"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["webp", "png", "jpeg"] }
+raw-window-handle = "0.6"
+rfd = "0.18.0"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Graphics_Dwm", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Services", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Registry"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+[build-dependencies]
+winresource = "0.1.34"

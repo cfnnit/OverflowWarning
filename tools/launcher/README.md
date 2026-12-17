@@ -23,7 +23,7 @@ To make an exe that runs without the .NET runtime installed, add
 
 | Path | Use |
 |---|---|
-| `%LOCALAPPDATA%\WSA-Next\launcher.json` | launcher settings: fork DLL folder, the two start options |
+| `%LOCALAPPDATA%\WSA-Next\launcher.json` | launcher settings: fork DLL folder, the two start options, optional background picture path (`BackgroundImage`) |
 | `%LOCALAPPDATA%\WSA-Next\mugimido.ini` | DLL settings (see SPEC.md); comments and unknown keys are kept on save |
 | `%LOCALAPPDATA%\WSA-Next\angle-blob-cache`, `angle-texture-cache` | sizes shown; contents deleted by "비우기" |
 | `%LOCALAPPDATA%\WSA-Next\angle-trace` | created / deleted by the "진단 기록" toggle |
@@ -31,12 +31,45 @@ To make an exe that runs without the .NET runtime installed, add
 | `D:\GameRunner\backup\*.orig` | read only |
 
 All external programs (adb, WSA-Next.exe, WsaClient.exe) are started with an argument list (no
-shell), with their output captured and a timeout. Long operations run in the background; the log box
-at the bottom shows progress. Only one operation runs at a time.
+shell), with their output captured and a timeout. Long operations run in the background; the main
+view shows the latest progress line (with a thin animated bar under the start button) and the full
+log is in the advanced window. Only one operation runs at a time.
 
-## Tabs and buttons
+## Look
 
-### 시작 (Start)
+Dark theme matching the game, drawn in code only (no game art, fonts or images are bundled):
+background `#0E0E12`, surface `#17171C`, lines `#2A2A33`, crimson accent `#C8102E` (hover `#E0213F`,
+pressed `#9E0C24`; `#EA3A55` for small accent text so it passes WCAG AA), text `#EDEDED` / `#9A9AA5`,
+warning `#E0A43A`. Malgun Gothic for Korean, Segoe UI for the small spaced English labels. Dark
+title bar via `DwmSetWindowAttribute` (attribute 20, falling back to 19). All controls are
+owner-drawn (`Widgets.cs`): flat buttons, check boxes, numeric inputs without spinners, a two-way
+toggle instead of the drop-down, a section list instead of tabs, and dark Yes/No dialogs in place
+of `MessageBox` (same texts; "아니요" is still the default). Sizes are logical pixels scaled by the
+window DPI (`Theme.S`) and re-applied on `DpiChanged`.
+
+Source files: `MainForm.cs` (all logic, behavior unchanged), `MainView.cs` (first screen),
+`AdvancedForm.cs` (고급 설정 window), `Widgets.cs`, `Theme.cs`.
+
+## Main view (520 x 640, fixed size)
+
+Title, `PATH TO NOWHERE · PC`, launcher / WSA-Next version, a status pill (WSA 꺼짐 / 실행 중, with
+a ↻ button that re-reads the status), a line saying whether the installed `libGLESv2.dll` is the
+fork build ("그래픽 최적화 적용됨") or not (warning color), the **게임 시작** button, the progress
+line, and two small links: **⚙ 고급 설정** and **WSA 끄기**.
+
+Optional background: 고급 설정 → 런처 → 배경 이미지 picks a local picture (only its path is
+stored); it is drawn scaled-to-fill under a 72 % black layer. Without one the background is the
+dark color with a soft spotlight and thin red lines.
+
+## 고급 설정 (advanced window)
+
+Opened from the main view; closing it only hides it. A section list on the left (시작 옵션, 상태,
+캐시, 설정, 관리, 런처) and the log at the bottom. The sections hold the same controls as the old
+tabs; the two start options moved from the 시작 tab to 시작 옵션.
+
+## Sections and buttons
+
+### 시작 (main view + 시작 옵션)
 - **게임 시작** — `adb connect 127.0.0.1:58526` (this also starts Android); if Android is still not
   up after ~30 s and no WSA VM exists, runs `WSA-Next.exe launch` once. Waits for
   `sys.boot_completed=1` (up to ~3 min), force-stops the game, applies the options, then
@@ -83,3 +116,15 @@ size; **폴더 열기** opens it in Explorer.
   when it differs from its `.orig`.
 
 Both warn first if the installed DLLs are neither the fork build nor the original.
+
+### 런처 (Launcher)
+**배경 이미지**: **찾아보기…** chooses a picture (png/jpg/bmp/gif; loaded as a copy, shrunk to at
+most 2560 px, the file is not kept open); **지우기** goes back to the default background. A missing
+file is shown in the warning color and ignored.
+
+## Screenshots
+
+`screens\` holds offscreen renders (`DrawToBitmap`) of the main view at 100 % / 150 % and of the
+advanced window, made with a small separate harness that constructs `MainForm(preview: true)`
+(no status refresh, no settings writes). `Mugimido.csproj` has `InternalsVisibleTo ScreenHarness`
+for that harness; the harness itself is not part of the launcher.

@@ -1,14 +1,15 @@
-# Mugimido for WSA-Next - installer / uninstaller (unofficial, single-game tuning for "Path to Nowhere")
+﻿# Overflow Warning (Oww) for WSA-Next - installer / uninstaller (unofficial, single-game tuning for "Path to Nowhere")
 #
 #   powershell -ExecutionPolicy Bypass -File install.ps1            install or update
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall restore WSA's own DLLs, remove the launcher
 #
-# Run it from the folder it was unpacked to (it expects Mugimido.exe and dll\ next to it).
+# Run it from the folder it was unpacked to (it expects OverflowWarning.exe and dll\ next to it).
 # What it does (and nothing else):
 #   1. checks the PC: AVX2 CPU, WSA-Next installed (package 2407.40000.4.0)
 #   2. stops WSA, keeps a copy of WSA's libGLESv2.dll / libEGL.dll in %LOCALAPPDATA%\Mugimido\backup
-#   3. copies the fork's libGLESv2.dll / libEGL.dll into the WSA package folder and checks them
-#   4. installs the launcher to %LOCALAPPDATA%\Mugimido and adds a desktop and Start menu shortcut
+#   3. copies Oww's libGLESv2.dll / libEGL.dll into the WSA package folder and checks them
+#   4. installs the launcher to %LOCALAPPDATA%\Mugimido\OverflowWarning.exe and adds desktop and Start menu
+#      shortcuts "Overflow Warning" (an old "무기미도" shortcut pointing into that folder is removed)
 #   5. downloads Google's platform-tools (adb) from dl.google.com if they are not there yet
 #   6. writes %LOCALAPPDATA%\WSA-Next\mugimido.ini with defaults if it does not exist
 # The game itself is never touched.
@@ -58,14 +59,30 @@ function New-Shortcut($path, $target) {
     $link  = $shell.CreateShortcut($path)
     $link.TargetPath       = $target
     $link.WorkingDirectory = Split-Path -Parent $target
-    $link.Description      = 'Mugimido launcher (unofficial)'
+    $link.Description      = 'Overflow Warning (unofficial fan-made launcher)'
+    $link.IconLocation     = "$target,0"
     $link.Save()
 }
 
 $wsa = Get-WsaFolder
 if (-not $wsa) { Fail 'WSA-Next가 설치되어 있지 않습니다. 먼저 https://github.com/wesmar/wsa-next 에서 설치하세요.' }
-$desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) '무기미도.lnk'
-$startLink   = Join-Path ([Environment]::GetFolderPath('Programs')) '무기미도.lnk'
+$desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Overflow Warning.lnk'
+$startLink   = Join-Path ([Environment]::GetFolderPath('Programs')) 'Overflow Warning.lnk'
+$oldLinks    = @((Join-Path ([Environment]::GetFolderPath('Desktop')) '무기미도.lnk'),
+                 (Join-Path ([Environment]::GetFolderPath('Programs')) '무기미도.lnk'))
+
+# Removes the shortcuts of the previous launcher name, but only when they point into our own folder.
+function Remove-OldShortcuts {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($l in $oldLinks) {
+        if (-not (Test-Path $l)) { continue }
+        $target = $shell.CreateShortcut($l).TargetPath
+        if ($target -and $target.StartsWith($appDir, [StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item $l -ErrorAction SilentlyContinue
+            Say "이전 바로가기 삭제: $l"
+        }
+    }
+}
 
 if ($Uninstall) {
     Stop-Wsa
@@ -75,6 +92,7 @@ if ($Uninstall) {
         else { Say "$f 백업이 없어 그대로 둡니다 (WSA-Next를 다시 설치하면 원래 파일로 돌아옵니다)." }
     }
     Remove-Item $desktopLink, $startLink -ErrorAction SilentlyContinue
+    Remove-OldShortcuts
     Say "런처와 백업은 $appDir 에 남아 있습니다. 필요 없으면 직접 지우세요. 캐시: %LOCALAPPDATA%\WSA-Next\angle-*"
     exit 0
 }
@@ -82,11 +100,11 @@ if ($Uninstall) {
 if (-not (Test-Avx2)) { Fail '이 CPU는 AVX2를 지원하지 않아 쓸 수 없습니다.' }
 if ($wsa.Version -ne '2407.40000.4.0') { Fail "WSA 패키지 버전이 $($wsa.Version) 입니다. 2407.40000.4.0 (WSA-Next)만 지원합니다." }
 foreach ($f in $dlls) { if (-not (Test-Path (Join-Path $here "dll\$f"))) { Fail "dll\$f 가 없습니다. 압축을 전부 풀고 실행하세요." } }
-if (-not (Test-Path (Join-Path $here 'Mugimido.exe'))) { Fail 'Mugimido.exe 가 없습니다.' }
+if (-not (Test-Path (Join-Path $here 'OverflowWarning.exe'))) { Fail 'OverflowWarning.exe 가 없습니다.' }
 
 $gfx = Join-Path $wsa.Folder 'gfxstream_backend.dll'
 if ((Get-FileHash $gfx).Hash -ne $knownGfxstream) {
-    Say '[주의] gfxstream_backend.dll 이 알려진 버전과 다릅니다. 압축 텍스처 최적화는 꺼진 채로 동작합니다.'
+    Say '[주의] gfxstream_backend.dll 이 알려진 WSA-Next 버전과 다릅니다. Oww의 압축 텍스처 최적화는 꺼진 채로 동작합니다.'
 }
 
 Stop-Wsa
@@ -98,13 +116,14 @@ foreach ($f in $dlls) {
     if (-not (Test-Path $b) -and -not $isOurs) { Copy-Item $installed $b; Say "$f 원본 백업" }
     Copy-Item (Join-Path $here "dll\$f") $installed -Force
     if ((Get-FileHash $installed).Hash -ne (Get-FileHash (Join-Path $here "dll\$f")).Hash) { Fail "$f 복사 확인 실패" }
-    Say "$f 설치됨"
+    Say "$f 설치됨 (Oww)"
 }
 
 New-Item -ItemType Directory -Force (Join-Path $appDir 'dll') | Out-Null
-Copy-Item (Join-Path $here 'Mugimido.exe') $appDir -Force
+Copy-Item (Join-Path $here 'OverflowWarning.exe') $appDir -Force
 foreach ($f in $dlls) { Copy-Item (Join-Path $here "dll\$f") (Join-Path $appDir "dll\$f") -Force }
-$exe = Join-Path $appDir 'Mugimido.exe'
+$exe = Join-Path $appDir 'OverflowWarning.exe'
+Remove-OldShortcuts
 New-Shortcut $desktopLink $exe
 New-Shortcut $startLink $exe
 Say "런처 설치: $exe"
@@ -122,7 +141,7 @@ if (-not (Test-Path $adb)) { Fail 'adb 를 준비하지 못했습니다.' }
 if (-not (Test-Path $iniPath)) {
     New-Item -ItemType Directory -Force (Split-Path -Parent $iniPath) | Out-Null
     @(
-        '# Mugimido settings (the launcher edits this; changes apply at the next WSA start)'
+        '# Overflow Warning (Oww) settings (the launcher edits this; changes apply at the next WSA start)'
         'disk_cache=1'
         'guest_astc=1'
         'astc_decoder=fork'
@@ -136,4 +155,4 @@ if (-not (Test-Path $iniPath)) {
 
 & 'C:\Program Files\WSA-Next\WSA-Next.exe' developer-mode on 2>$null | Out-Null
 Say ''
-Say '설치 완료. 바탕 화면의 "무기미도" 런처로 시작하세요.'
+Say '설치 완료. 바탕 화면의 "Overflow Warning" 으로 시작하세요.'
