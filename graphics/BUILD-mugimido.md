@@ -1,7 +1,6 @@
 # Building Oww's ANGLE (libEGL.dll, libGLESv2.dll)
 
-The result runs in WSA 2407 with gfxstream and was checked to boot Android, report OpenGL ES 3.1
-and ASTC, and run the game.
+Target: WSA 2407 with gfxstream (boots Android, reports OpenGL ES 3.1 and ASTC, runs the game).
 
 ## Source
 
@@ -46,12 +45,11 @@ Build Tools install above).
 
 ## Build and deploy
 
-`autoninja -C out\WSA libEGL libGLESv2` (running it at below-normal priority keeps the PC usable;
-the first build takes about 1 hour on a 4-core laptop CPU).
+`autoninja -C out\WSA libEGL libGLESv2` (first build about 1 hour on a 4-core laptop; below-normal
+priority keeps the PC usable).
 
-Deploy with the launcher: point 고급 설정 › 관리 › Oww DLL 폴더 at `out\WSA` and press **Oww 설치**.
-It stops WSA, keeps WSA-Next's originals in `%LOCALAPPDATA%\Mugimido\backup\<name>.orig`, copies
-the two DLLs and checks their SHA-256. By hand: stop WSA (WsaClient `/shutdown`; wait until
+Deploy with the launcher: point 고급 설정 › 관리 › Oww DLL 폴더 at `out\WSA` and press **Oww 설치**
+(backs up WSA-Next's originals, copies, verifies SHA-256). By hand: stop WSA (WsaClient `/shutdown`; wait until
 `WsaService` is Stopped), copy the two DLLs into the WSA package folder
 (`(Get-AppxPackage MicrosoftCorporationII.WindowsSubsystemForAndroid).InstallLocation`, needs
 administrator rights), start WSA.
@@ -84,4 +82,3 @@ override it. They take effect at the next WSA start.
 ## Results
 
 The fork decoder's output matched gfxstream's within 1/255 on every checked image (12 of 12).
-Timing results are summarized in the [root README](../README.md#oww-기능).

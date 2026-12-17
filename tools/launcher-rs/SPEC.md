@@ -1,6 +1,9 @@
 # Overflow Warning — shared contract (launcher ⇄ Oww graphics DLL)
 
-## Paths (under `%LOCALAPPDATA%\WSA-Next`, the real path; WsaClient writes there too. The two cache folders are under `cache_dir` when it is set, see below)
+## Paths
+
+Under `%LOCALAPPDATA%\WSA-Next` (the real path; WsaClient writes there too). The two cache folders
+move under `cache_dir` when it is set.
 
 | Path | Owner | Meaning |
 |---|---|---|
@@ -29,13 +32,12 @@ start.
 ### `cache_dir`
 
 - Missing or empty = `%LOCALAPPDATA%\WSA-Next`. Leading/trailing spaces and a trailing `\` or `/`
-  are ignored. Drive paths (`D:\...`, including the root `D:\`) and UNC paths
-  (`\\server\share\...`) are accepted; a relative path (including a bare `D:`) or invalid UTF-8
-  counts as unusable. An `ANGLE_WSA_CACHE_DIR` that is empty or only spaces counts as unset.
-- Length limit: at most 160 UTF-16 characters after trimming (the cache files must stay under
-  Windows' 260-character path limit). A longer path counts as unusable; the launcher refuses it.
-- With `cache_dir` set the caches are `<cache_dir>\angle-blob-cache\v<16 hex>` and
-  `<cache_dir>\angle-texture-cache\v1` (same sub-layout, only the parent changes).
+  are ignored. Drive paths (`D:\...`, also `D:\`) and UNC paths (`\\server\share\...`) are
+  accepted; a relative path (also a bare `D:`) or invalid UTF-8 is unusable. An
+  `ANGLE_WSA_CACHE_DIR` that is empty or only spaces counts as unset.
+- At most 160 UTF-16 characters after trimming (cache files must stay under MAX_PATH); longer is
+  unusable and the launcher refuses it.
+- Caches: `<cache_dir>\angle-blob-cache\v<16 hex>` and `<cache_dir>\angle-texture-cache\v1`.
   `ANGLE_WSA_DISK_CACHE_DIR`, if set, still wins for the blob cache only.
 - `mugimido.ini` and `angle-trace\` always stay in `%LOCALAPPDATA%\WSA-Next`.
 - If the folder is unusable (see above), cannot be created or is not a folder, the DLL uses `%LOCALAPPDATA%\WSA-Next`
