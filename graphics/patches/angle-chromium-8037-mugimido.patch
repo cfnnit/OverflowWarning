@@ -1,0 +1,1760 @@
+From: mugimido fork
+Subject: [PATCH] Disk blob cache, guest ASTC, multithreaded ASTC decode, perf trace
+
+Apply after the four WSA-Next ANGLE patches (context-switch-rebind, vulkan-d3d11-interop,
+context-init-errors, egl-trace). Builds only for AVX2 hosts (astcenc is compiled with AVX2).
+
+* BlobCache: disk layer under the memory/application cache (%LOCALAPPDATA%\WSA-Next\angle-blob-cache).
+  ANGLE_WSA_DISK_CACHE=0 off, ANGLE_WSA_DISK_CACHE_DIR elsewhere.
+* Display: gfxstream ASTC gate patched in memory so the guest gets GL_KHR_texture_compression_astc_ldr
+  (ANGLE_WSA_GUEST_ASTC=0 off); gfxstream ASTC decoder slot replaced by WsaDecompressAstc (ANGLE astcenc,
+  4 threads, helpers below normal priority; first 4 images per block size checked against gfxstream within
+  1/255; ANGLE_WSA_ASTC_DECODER=gfxstream, ANGLE_WSA_ASTC_THREADS).
+* WsaPerfTrace: per-second timings of decode/upload/compile/lock when %LOCALAPPDATA%\WSA-Next\angle-trace exists.
+
+diff --git a/src/image_util/AstcDecompressor.cpp b/src/image_util/AstcDecompressor.cpp
+index b32affd6dd..404d06f044 100644
+--- a/src/image_util/AstcDecompressor.cpp
++++ b/src/image_util/AstcDecompressor.cpp
+@@ -7,10 +7,18 @@
+ // AstcDecompressorImpl.cpp: Decodes ASTC-encoded textures.
+ 
+ #include <array>
++#include <algorithm>
++#include <thread>
++#include <mutex>
++#include <condition_variable>
+ #include <future>
+ #include <unordered_map>
+ 
+ #include "astcenc.h"
++
++#if defined(_WIN32)
++#    include <windows.h>
++#endif
+ #include "common/SimpleMutex.h"
+ #include "common/WorkerThread.h"
+ #include "image_util/AstcDecompressor.h"
+@@ -257,4 +265,215 @@ AstcDecompressor &AstcDecompressor::get()
+     return *instance;
+ }
+ 
++
++// WSA-Next (mugimido fork): see AstcDecompressor.h.
++namespace
++{
++constexpr uint32_t kWsaMaxThreads = 16;
++
++class WsaAstcDecoder final : angle::NonCopyable
++{
++  public:
++    static WsaAstcDecoder &Get()
++    {
++        static WsaAstcDecoder *decoder = new WsaAstcDecoder();
++        return *decoder;
++    }
++
++    int32_t decompress(uint32_t threads,
++                       uint32_t width,
++                       uint32_t height,
++                       uint32_t blockWidth,
++                       uint32_t blockHeight,
++                       const uint8_t *input,
++                       size_t inputLength,
++                       uint8_t *output)
++    {
++        threads = std::max(1u, std::min(threads, kWsaMaxThreads));
++        std::lock_guard<std::mutex> decodeLock(mDecodeMutex);
++
++        Key key{blockWidth, blockHeight, threads};
++        auto found = mContexts.find(key);
++        if (found == mContexts.end())
++        {
++            astcenc_config config = {};
++            astcenc_error error =
++                astcenc_config_init(ASTCENC_PRF_LDR, blockWidth, blockHeight, 1,
++                                    ASTCENC_PRE_FASTEST, ASTCENC_FLG_DECOMPRESS_ONLY, &config);
++            astcenc_context *context = nullptr;
++            if (error == ASTCENC_SUCCESS)
++            {
++                error = astcenc_context_alloc(&config, threads, &context);
++            }
++            if (error != ASTCENC_SUCCESS)
++            {
++                return error;
++            }
++            found = mContexts.emplace(key, context).first;
++        }
++        astcenc_context *context = found->second;
++
++        void *slices        = output;
++        astcenc_image image = {};
++        image.dim_x         = width;
++        image.dim_y         = height;
++        image.dim_z         = 1;
++        image.data_type     = ASTCENC_TYPE_U8;
++        image.data          = &slices;
++
++        // astcenc hands blocks out on demand in granules of 128 (there is no barrier), so a
++        // helper is only worth waking for every 256 blocks; small images stay on this thread.
++        const uint64_t blocks = static_cast<uint64_t>((width + blockWidth - 1) / blockWidth) *
++                                ((height + blockHeight - 1) / blockHeight);
++        ensureWorkers(threads - 1);
++        const uint32_t helpers = static_cast<uint32_t>(
++            std::min<uint64_t>(std::min(threads - 1, mWorkerCount), blocks / 256));
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mJob     = Job{context, input, inputLength, &image};
++            mPending = helpers;
++            mResult  = ASTCENC_SUCCESS;
++            mActive  = helpers;
++            ++mGeneration;
++        }
++        mWake.notify_all();
++
++        astcenc_error result =
++            astcenc_decompress_image(context, input, inputLength, &image, &kSwizzle, 0);
++        {
++            std::unique_lock<std::mutex> lock(mMutex);
++            mDone.wait(lock, [this] { return mPending == 0; });
++            if (result == ASTCENC_SUCCESS)
++            {
++                result = mResult;
++            }
++        }
++        astcenc_decompress_reset(context);
++        return result;
++    }
++
++  private:
++    struct Key
++    {
++        uint32_t blockWidth;
++        uint32_t blockHeight;
++        uint32_t threads;
++        bool operator==(const Key &other) const
++        {
++            return blockWidth == other.blockWidth && blockHeight == other.blockHeight &&
++                   threads == other.threads;
++        }
++    };
++    struct KeyHash
++    {
++        std::size_t operator()(const Key &k) const
++        {
++            return (k.blockWidth << 16) | (k.blockHeight << 8) | k.threads;
++        }
++    };
++    struct Job
++    {
++        astcenc_context *context = nullptr;
++        const uint8_t *input     = nullptr;
++        size_t inputLength       = 0;
++        astcenc_image *image     = nullptr;
++    };
++
++    struct Start
++    {
++        WsaAstcDecoder *decoder;
++        uint32_t index;
++    };
++
++    static DWORD WINAPI WorkerMain(void *param)
++    {
++        Start *start = static_cast<Start *>(param);
++        WsaAstcDecoder *decoder = start->decoder;
++        const uint32_t index    = start->index;
++        delete start;
++        decoder->workerLoop(index);
++        return 0;
++    }
++
++    // Workers that fail to start are simply not there: decompress() uses fewer helpers.
++    void ensureWorkers(uint32_t count)
++    {
++        while (mWorkerCount < count)
++        {
++            Start *start  = new Start{this, mWorkerCount + 1};  // thread index 1..count
++            HANDLE thread = CreateThread(nullptr, 0, &WorkerMain, start, 0, nullptr);
++            if (thread == nullptr)
++            {
++                delete start;
++                return;
++            }
++            CloseHandle(thread);
++            ++mWorkerCount;
++        }
++    }
++
++    void workerLoop(uint32_t index)
++    {
++        // The Android VM's vCPUs (and the game's audio in them) come first; a preempted worker
++        // only delays its own granule of blocks.
++        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++        uint64_t seen = 0;
++        for (;;)
++        {
++            Job job;
++            {
++                std::unique_lock<std::mutex> lock(mMutex);
++                mWake.wait(lock, [&] { return mGeneration != seen && index <= mActive; });
++                seen = mGeneration;
++                job  = mJob;
++            }
++            const astcenc_error error = astcenc_decompress_image(
++                job.context, job.input, job.inputLength, job.image, &kSwizzle, index);
++            {
++                std::lock_guard<std::mutex> lock(mMutex);
++                if (error != ASTCENC_SUCCESS && mResult == ASTCENC_SUCCESS)
++                {
++                    mResult = error;
++                }
++                if (--mPending == 0)
++                {
++                    mDone.notify_one();
++                }
++            }
++        }
++    }
++
++    std::mutex mDecodeMutex;
++    std::unordered_map<Key, astcenc_context *, KeyHash> mContexts;
++
++    std::mutex mMutex;
++    std::condition_variable mWake;
++    std::condition_variable mDone;
++    Job mJob;
++    uint64_t mGeneration  = 0;
++    uint32_t mActive      = 0;
++    uint32_t mPending     = 0;
++    astcenc_error mResult = ASTCENC_SUCCESS;
++    uint32_t mWorkerCount = 0;
++};
++}  // namespace
++
++bool WsaAstcAvailable()
++{
++    return AstcDecompressor::get().available();
++}
++
++int32_t WsaDecompressAstc(uint32_t threads,
++                          uint32_t imgWidth,
++                          uint32_t imgHeight,
++                          uint32_t blockWidth,
++                          uint32_t blockHeight,
++                          const uint8_t *input,
++                          size_t inputLength,
++                          uint8_t *output)
++{
++    return WsaAstcDecoder::Get().decompress(threads, imgWidth, imgHeight, blockWidth, blockHeight,
++                                            input, inputLength, output);
++}
++
+ }  // namespace angle
+diff --git a/src/image_util/AstcDecompressor.h b/src/image_util/AstcDecompressor.h
+index 8813a85325..cd3c84e3dd 100644
+--- a/src/image_util/AstcDecompressor.h
++++ b/src/image_util/AstcDecompressor.h
+@@ -62,6 +62,20 @@ class AstcDecompressor
+     virtual const char *getStatusString(int32_t statusCode) const = 0;
+ };
+ 
++
++// WSA-Next (mugimido fork): decode ASTC (LDR profile, RGBA8 output, no swizzle - the same as
++// gfxstream's AstcCpuDecompressorImpl::decompress) with up to `threads` threads: the calling thread
++// and persistent workers of this module. Calls are serialized. Returns 0 (ASTCENC_SUCCESS) or an
++// astcenc error code. WsaAstcAvailable() is false when astcenc is not built in or cannot run.
++bool WsaAstcAvailable();
++int32_t WsaDecompressAstc(uint32_t threads,
++                          uint32_t imgWidth,
++                          uint32_t imgHeight,
++                          uint32_t blockWidth,
++                          uint32_t blockHeight,
++                          const uint8_t *input,
++                          size_t inputLength,
++                          uint8_t *output);
+ }  // namespace angle
+ 
+ #endif  // IMAGE_UTIL_ASTC_CPU_DECOMPRESSOR_H_
+diff --git a/src/image_util/AstcDecompressorNoOp.cpp b/src/image_util/AstcDecompressorNoOp.cpp
+index 427f460c64..4b25d6c05a 100644
+--- a/src/image_util/AstcDecompressorNoOp.cpp
++++ b/src/image_util/AstcDecompressorNoOp.cpp
+@@ -46,4 +46,21 @@ AstcDecompressor &AstcDecompressor::get()
+     return *instance;
+ }
+ 
++bool WsaAstcAvailable()
++{
++    return false;
++}
++
++int32_t WsaDecompressAstc(uint32_t,
++                          uint32_t,
++                          uint32_t,
++                          uint32_t,
++                          uint32_t,
++                          const uint8_t *,
++                          size_t,
++                          uint8_t *)
++{
++    return -1;
++}
++
+ }  // namespace angle
+diff --git a/src/libANGLE/BlobCache.cpp b/src/libANGLE/BlobCache.cpp
+index b2f78073bb..545b101af0 100644
+--- a/src/libANGLE/BlobCache.cpp
++++ b/src/libANGLE/BlobCache.cpp
+@@ -14,6 +14,348 @@
+ #include "libANGLE/histogram_macros.h"
+ #include "platform/PlatformMethods.h"
+ 
++#include <algorithm>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_set>
++#include <vector>
++
++#include "common/angle_version_info.h"
++#include "common/system_utils.h"
++
++#if defined(ANGLE_PLATFORM_WINDOWS)
++#    include <windows.h>
++#endif
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
++namespace
++{
++// WSA-Next (mugimido fork): keep ANGLE's blobs (compiled programs and shaders, keyed by a hash
++// of their inputs, the GPU's renderer string and ANGLE's own shader/program version) on disk, so a
++// program linked in one WSA session is found again after WSA restarts. WSA's gfxstream gives
++// ANGLE a blob cache that lives in memory only, and without its callbacks ANGLE's own cache is
++// memory-only too. This layer sits under both: a miss in memory is looked up on disk, and every
++// blob put() stores is also written to disk once, by a background thread.
++// Blobs a later lookup rejects are removed from disk through BlobCache::remove(). Blobs of another
++// ANGLE build live in another version directory, which is deleted at start.
++// Not used for putApplication()'s direct callers (Vulkan pipeline-cache chunks are rewritten
++// under the same keys). Off with ANGLE_WSA_DISK_CACHE=0. Directory: ANGLE_WSA_DISK_CACHE_DIR,
++// else %LOCALAPPDATA%\WSA-Next\angle-blob-cache, one subdirectory per ANGLE program version.
++#if defined(ANGLE_PLATFORM_WINDOWS)
++class WsaDiskBlobCache final : angle::NonCopyable
++{
++  public:
++    static WsaDiskBlobCache &Get()
++    {
++        static WsaDiskBlobCache *cache = new WsaDiskBlobCache();
++        return *cache;
++    }
++
++    bool load(const egl::BlobCache::Key &key, std::vector<uint8_t> *out)
++    {
++        if (!mEnabled)
++        {
++            return false;
++        }
++        const std::wstring file = pathFor(key);
++        HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
++                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++        if (h == INVALID_HANDLE_VALUE)
++        {
++            return false;
++        }
++        Header header  = {};
++        LARGE_INTEGER fileSize = {};
++        bool ok = GetFileSizeEx(h, &fileSize) && ReadAll(h, &header, sizeof(header)) &&
++                  memcmp(header.magic, kMagic, sizeof(kMagic)) == 0 && header.size > 0 &&
++                  header.size <= kMaxBlobBytes &&
++                  static_cast<uint64_t>(fileSize.QuadPart) == sizeof(header) + header.size;
++        if (ok)
++        {
++            out->resize(static_cast<size_t>(header.size));
++            ok = ReadAll(h, out->data(), out->size()) &&
++                 Fnv1a(out->data(), out->size()) == header.checksum;
++        }
++        CloseHandle(h);
++        if (!ok)
++        {
++            out->clear();
++            DeleteFileW(file.c_str());
++            return false;
++        }
++        std::lock_guard<angle::SimpleMutex> lock(mMutex);
++        mKnown.insert(key);
++        return true;
++    }
++
++    void store(const egl::BlobCache::Key &key, const uint8_t *data, size_t size)
++    {
++        if (!mEnabled || data == nullptr || size <= 1 || size > kMaxBlobBytes)
++        {
++            return;
++        }
++        {
++            std::lock_guard<angle::SimpleMutex> lock(mMutex);
++            if (mQueuedBytes + size > kMaxSessionBytes || !mKnown.insert(key).second)
++            {
++                return;
++            }
++            mQueuedBytes += size;
++            mQueue.push_back(Job{key, std::vector<uint8_t>(data, data + size)});
++        }
++        mWake.notify_one();
++    }
++
++    void erase(const egl::BlobCache::Key &key)
++    {
++        if (!mEnabled)
++        {
++            return;
++        }
++        {
++            std::lock_guard<angle::SimpleMutex> lock(mMutex);
++            mKnown.erase(key);
++        }
++        DeleteFileW(pathFor(key).c_str());
++    }
++
++  private:
++    struct Header
++    {
++        char magic[8];
++        uint64_t size;
++        uint64_t checksum;
++    };
++    struct Job
++    {
++        egl::BlobCache::Key key;
++        std::vector<uint8_t> data;
++    };
++    struct KeyHash
++    {
++        size_t operator()(const egl::BlobCache::Key &key) const
++        {
++            size_t hash = 0;
++            memcpy(&hash, key.data(), std::min(sizeof(hash), key.size()));
++            return hash;
++        }
++    };
++    static constexpr char kMagic[8]            = {'W', 'S', 'A', 'B', 'L', 'O', 'B', '1'};
++    static constexpr uint64_t kMaxBlobBytes    = 64ull << 20;
++    static constexpr uint64_t kMaxSessionBytes = 1024ull << 20;
++
++    WsaDiskBlobCache()
++    {
++        if (angle::GetEnvironmentVar("ANGLE_WSA_DISK_CACHE") == "0")
++        {
++            return;
++        }
++        std::string root = angle::GetEnvironmentVar("ANGLE_WSA_DISK_CACHE_DIR");
++        if (root.empty())
++        {
++            const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
++            if (base.empty())
++            {
++                return;
++            }
++            root = base + "\\WSA-Next\\angle-blob-cache";
++        }
++        const std::string version = "v" + HexOf(reinterpret_cast<const uint8_t *>(
++                                                   angle::GetANGLEShaderProgramVersion()),
++                                               static_cast<size_t>(std::min(
++                                                   8, angle::GetANGLEShaderProgramVersionHashSize())));
++        const std::string dir = root + "\\" + version;
++        if (!(angle::IsDirectory(dir.c_str()) || angle::CreateDirectories(dir)))
++        {
++            return;
++        }
++        mRootW    = angle::Widen(root);
++        mVersionW = angle::Widen(version);
++        mDirW     = angle::Widen(dir);
++        mEnabled  = true;
++        std::thread(&WsaDiskBlobCache::writerLoop, this).detach();
++    }
++
++    void writerLoop()
++    {
++        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++        cleanUp();
++        for (;;)
++        {
++            Job job;
++            {
++                std::unique_lock<angle::SimpleMutex> lock(mMutex);
++                mWake.wait(lock, [this] { return !mQueue.empty(); });
++                job = std::move(mQueue.front());
++                mQueue.pop_front();
++            }
++            write(job.key, job.data);
++        }
++    }
++
++    void write(const egl::BlobCache::Key &key, const std::vector<uint8_t> &data)
++    {
++        const std::wstring file = pathFor(key);
++        if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES)
++        {
++            return;
++        }
++        const std::wstring tmp = file + L".tmp";
++        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++                               FILE_ATTRIBUTE_NORMAL, nullptr);
++        if (h == INVALID_HANDLE_VALUE)
++        {
++            return;
++        }
++        Header header = {};
++        memcpy(header.magic, kMagic, sizeof(kMagic));
++        header.size     = data.size();
++        header.checksum = Fnv1a(data.data(), data.size());
++        const bool ok   = WriteAll(h, &header, sizeof(header)) &&
++                        WriteAll(h, data.data(), data.size());
++        CloseHandle(h);
++        if (!ok || !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))
++        {
++            DeleteFileW(tmp.c_str());
++        }
++    }
++
++    // Leftover temporary files in this version's directory and the directories of other ANGLE
++    // builds, whose blobs no build will ask for again.
++    void cleanUp()
++    {
++        DeleteMatching(mDirW, L"*.tmp");
++        WIN32_FIND_DATAW found = {};
++        HANDLE find = FindFirstFileW((mRootW + L"\\v*").c_str(), &found);
++        if (find == INVALID_HANDLE_VALUE)
++        {
++            return;
++        }
++        do
++        {
++            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
++                mVersionW != found.cFileName)
++            {
++                const std::wstring other = mRootW + L"\\" + found.cFileName;
++                DeleteMatching(other, L"*");
++                RemoveDirectoryW(other.c_str());
++            }
++        } while (FindNextFileW(find, &found));
++        FindClose(find);
++    }
++
++    static void DeleteMatching(const std::wstring &dir, const wchar_t *pattern)
++    {
++        WIN32_FIND_DATAW found = {};
++        HANDLE find = FindFirstFileW((dir + L"\\" + pattern).c_str(), &found);
++        if (find == INVALID_HANDLE_VALUE)
++        {
++            return;
++        }
++        do
++        {
++            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
++            {
++                DeleteFileW((dir + L"\\" + found.cFileName).c_str());
++            }
++        } while (FindNextFileW(find, &found));
++        FindClose(find);
++    }
++
++    static bool ReadAll(HANDLE h, void *buffer, size_t size)
++    {
++        uint8_t *at = static_cast<uint8_t *>(buffer);
++        while (size > 0)
++        {
++            DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 30));
++            DWORD done  = 0;
++            if (!ReadFile(h, at, chunk, &done, nullptr) || done == 0)
++            {
++                return false;
++            }
++            at += done;
++            size -= done;
++        }
++        return true;
++    }
++
++    static bool WriteAll(HANDLE h, const void *buffer, size_t size)
++    {
++        const uint8_t *at = static_cast<const uint8_t *>(buffer);
++        while (size > 0)
++        {
++            DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 30));
++            DWORD done  = 0;
++            if (!WriteFile(h, at, chunk, &done, nullptr) || done == 0)
++            {
++                return false;
++            }
++            at += done;
++            size -= done;
++        }
++        return true;
++    }
++
++    static uint64_t Fnv1a(const uint8_t *data, size_t size)
++    {
++        uint64_t hash = 1469598103934665603ull;
++        for (size_t i = 0; i < size; ++i)
++        {
++            hash = (hash ^ data[i]) * 1099511628211ull;
++        }
++        return hash;
++    }
++
++    static std::string HexOf(const uint8_t *bytes, size_t size)
++    {
++        static constexpr char kDigits[] = "0123456789abcdef";
++        std::string hex;
++        hex.reserve(size * 2);
++        for (size_t i = 0; i < size; ++i)
++        {
++            hex.push_back(kDigits[bytes[i] >> 4]);
++            hex.push_back(kDigits[bytes[i] & 0xF]);
++        }
++        return hex;
++    }
++
++    std::wstring pathFor(const egl::BlobCache::Key &key) const
++    {
++        return mDirW + L"\\" + angle::Widen(HexOf(key.data(), key.size())) + L".bin";
++    }
++
++    bool mEnabled = false;
++    std::wstring mRootW;
++    std::wstring mVersionW;
++    std::wstring mDirW;
++    angle::SimpleMutex mMutex;
++    std::condition_variable_any mWake;
++    std::deque<Job> mQueue;
++    std::unordered_set<egl::BlobCache::Key, KeyHash> mKnown;
++    uint64_t mQueuedBytes = 0;
++};
++#else
++class WsaDiskBlobCache final : angle::NonCopyable
++{
++  public:
++    static WsaDiskBlobCache &Get()
++    {
++        static WsaDiskBlobCache cache;
++        return cache;
++    }
++    bool load(const egl::BlobCache::Key &, std::vector<uint8_t> *) { return false; }
++    void store(const egl::BlobCache::Key &, const uint8_t *, size_t) {}
++    void erase(const egl::BlobCache::Key &) {}
++};
++#endif  // defined(ANGLE_PLATFORM_WINDOWS)
++}  // namespace
++#pragma clang diagnostic pop
++
+ namespace egl
+ {
+ BlobCache::BlobCache(size_t maxCacheSizeBytes)
+@@ -26,6 +368,7 @@ void BlobCache::put(const gl::Context *context,
+                     const BlobCache::Key &key,
+                     angle::MemoryBuffer &&value)
+ {
++    WsaDiskBlobCache::Get().store(key, value.data(), value.size());
+     if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
+     {
+         putApplication(context, key, value);
+@@ -90,53 +433,97 @@ bool BlobCache::get(const gl::Context *context,
+     // Look into the application's cache, if there is such a cache
+     if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
+     {
+-        std::scoped_lock<angle::SimpleMutex> lock(mBlobCacheMutex);
+-        EGLsizeiANDROID valueSize =
+-            callBlobGetCallback(context, key.data(), key.size(), nullptr, 0);
+-        if (valueSize <= 0)
+         {
+-            return false;
+-        }
++            std::scoped_lock<angle::SimpleMutex> lock(mBlobCacheMutex);
++            EGLsizeiANDROID valueSize =
++                callBlobGetCallback(context, key.data(), key.size(), nullptr, 0);
++            if (valueSize > 0)
++            {
++                angle::MemoryBuffer *scratchMemory;
++                bool result = scratchBuffer->get(valueSize, &scratchMemory);
++                if (!result)
++                {
++                    ERR() << "Failed to allocate memory for binary blob";
++                    return false;
++                }
+ 
+-        angle::MemoryBuffer *scratchMemory;
+-        bool result = scratchBuffer->get(valueSize, &scratchMemory);
+-        if (!result)
+-        {
+-            ERR() << "Failed to allocate memory for binary blob";
+-            return false;
+-        }
++                EGLsizeiANDROID originalValueSize = valueSize;
++                valueSize = callBlobGetCallback(context, key.data(), key.size(),
++                                                scratchMemory->data(), valueSize);
+ 
+-        EGLsizeiANDROID originalValueSize = valueSize;
+-        valueSize =
+-            callBlobGetCallback(context, key.data(), key.size(), scratchMemory->data(), valueSize);
++                // Make sure the key/value pair still exists/is unchanged after the second call
++                // (modifications to the application cache by another thread are a possibility)
++                if (valueSize != originalValueSize)
++                {
++                    WARN() << "Binary blob no longer available in cache (removed by a thread?)";
++                    return false;
++                }
+ 
+-        // Make sure the key/value pair still exists/is unchanged after the second call
+-        // (modifications to the application cache by another thread are a possibility)
+-        if (valueSize != originalValueSize)
+-        {
+-            // This warning serves to find issues with the application cache, none of which are
+-            // currently known to be thread-safe.  If such a use ever arises, this WARN can be
+-            // removed.
+-            WARN() << "Binary blob no longer available in cache (removed by a thread?)";
+-            return false;
++                *valueOut = BlobCache::Value(scratchMemory->data(), valueSize);
++                return true;
++            }
+         }
++        // WSA-Next: not in the application's (memory-only) cache: try the disk.
++        return getFromDisk(context, scratchBuffer, key, valueOut);
++    }
+ 
+-        *valueOut = BlobCache::Value(scratchMemory->data(), valueSize);
+-        return true;
++    {
++        std::scoped_lock<angle::SimpleMutex> lock(mBlobCacheMutex);
++        // Otherwise we are doing caching internally, so try to find it there
++        const CacheEntry *entry;
++        if (mBlobCache.get(key, &entry))
++        {
++            *valueOut = BlobCache::Value(entry->first.data(), entry->first.size());
++            return true;
++        }
+     }
++    // WSA-Next: not in memory: try the disk.
++    return getFromDisk(context, scratchBuffer, key, valueOut);
++}
+ 
+-    std::scoped_lock<angle::SimpleMutex> lock(mBlobCacheMutex);
+-    // Otherwise we are doing caching internally, so try to find it there
+-    const CacheEntry *entry;
+-    bool result = mBlobCache.get(key, &entry);
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
++bool BlobCache::getFromDisk(const gl::Context *context,
++                            angle::ScratchBuffer *scratchBuffer,
++                            const BlobCache::Key &key,
++                            BlobCache::Value *valueOut)
++{
++    // Called without mBlobCacheMutex held.
++    if (scratchBuffer == nullptr)
++    {
++        return false;
++    }
++    std::vector<uint8_t> data;
++    if (!WsaDiskBlobCache::Get().load(key, &data))
++    {
++        return false;
++    }
++    angle::MemoryBuffer *scratchMemory;
++    if (!scratchBuffer->get(data.size(), &scratchMemory))
++    {
++        return false;
++    }
++    memcpy(scratchMemory->data(), data.data(), data.size());
+ 
+-    if (result)
++    // Give the blob back to the application cache above the disk, so the next lookup in this
++    // session stays in memory.
++    angle::MemoryBuffer copy;
++    if (copy.resize(data.size()))
+     {
+-        *valueOut = BlobCache::Value(entry->first.data(), entry->first.size());
++        memcpy(copy.data(), data.data(), data.size());
++        // Only into an application cache: on the internal path get() hands out pointers into
++        // mBlobCache entries, which an insert here could evict under another thread.
++        if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
++        {
++            putApplication(context, key, copy);
++        }
+     }
+ 
+-    return result;
++    *valueOut = BlobCache::Value(scratchMemory->data(), data.size());
++    return true;
+ }
++#pragma clang diagnostic pop
+ 
+ bool BlobCache::getAt(size_t index, const BlobCache::Key **keyOut, BlobCache::Value *valueOut)
+ {
+@@ -181,6 +568,8 @@ BlobCache::GetAndDecompressResult BlobCache::getAndDecompress(
+ 
+ void BlobCache::remove(const BlobCache::Key &key)
+ {
++    // WSA-Next: a blob that was rejected must not come back from disk.
++    WsaDiskBlobCache::Get().erase(key);
+     std::scoped_lock<angle::SimpleMutex> lock(mBlobCacheMutex);
+     mBlobCache.eraseByKey(key);
+ }
+diff --git a/src/libANGLE/BlobCache.h b/src/libANGLE/BlobCache.h
+index b8eed167d0..3867bdee63 100644
+--- a/src/libANGLE/BlobCache.h
++++ b/src/libANGLE/BlobCache.h
+@@ -83,6 +83,12 @@ class BlobCache final : angle::NonCopyable
+                            BlobCache::Value *valueOut);
+ 
+     // For querying the contents of the cache.
++    // WSA-Next: the on-disk layer under the memory or application cache. Called on a miss there.
++    [[nodiscard]] bool getFromDisk(const gl::Context *context,
++                                   angle::ScratchBuffer *scratchBuffer,
++                                   const BlobCache::Key &key,
++                                   BlobCache::Value *valueOut);
++
+     [[nodiscard]] bool getAt(size_t index,
+                              const BlobCache::Key **keyOut,
+                              BlobCache::Value *valueOut);
+diff --git a/src/libANGLE/Display.cpp b/src/libANGLE/Display.cpp
+index cec3d51c91..f69d69d6e4 100644
+--- a/src/libANGLE/Display.cpp
++++ b/src/libANGLE/Display.cpp
+@@ -9,6 +9,14 @@
+ // [EGL 1.4] section 2.1.2 page 3.
+ 
+ #include "libANGLE/Display.h"
++
++#if defined(_WIN32)
++#    include <intrin.h>
++#endif
++
++#include <mutex>
++
++#include <atomic>
+ #include "common/unsafe_buffers.h"
+ 
+ #include <algorithm>
+@@ -26,6 +34,8 @@
+ #include "common/platform_helpers.h"
+ #include "common/string_utils.h"
+ #include "common/system_utils.h"
++#include "libANGLE/WsaPerfTrace.h"
++#include "image_util/AstcDecompressor.h"
+ #include "common/tls.h"
+ #include "common/utilities.h"
+ #include "gpu_info_util/SystemInfo.h"
+@@ -980,6 +990,237 @@ void WsaRaiseGfxstreamGlesVersion()
+     }
+ }
+ #    pragma clang diagnostic pop
++
++// WSA-Next (mugimido fork): ASTC for the guest. Microsoft's gfxstream (WSA 2407.40000.4.0) has an
++// astcenc-based CPU decoder (AstcCpuDecompressorImpl) and decodes ASTC uploads with it, but when
++// it builds the guest's extension string it asks the decoder whether it is available, drops the
++// answer and advertises GL_KHR_texture_compression_astc_ldr only if the host GL lists it - which
++// ANGLE on NVIDIA does not. So Unity decodes ASTC itself, as ARM code under translation.
++// At RVA 0x161ce2 `cmp r15, -1` (r15: position of the extension name in the host string, or -1)
++// decides the following `je`; `test al, al; nop` makes it test the decoder's answer instead,
++// which the indirect call just before returned in AL. Only in this process's memory, only when
++// the 16 bytes around it are exactly those of the known gfxstream; a file patched on disk the
++// same way is left alone.
++constexpr uint32_t kGfxstreamAstcGateRva        = 0x161cdc;
++constexpr size_t kGfxstreamAstcGatePatchOffset  = 6;
++constexpr uint8_t kGfxstreamAstcGateOriginal[] = {0xFF, 0x15, 0x2E, 0xC3, 0x4E, 0x00, 0x49, 0x83,
++                                                  0xFF, 0xFF, 0x0F, 0x84, 0x8C, 0x01, 0x00, 0x00};
++constexpr uint8_t kGfxstreamAstcGatePatched[]  = {0xFF, 0x15, 0x2E, 0xC3, 0x4E, 0x00, 0x84, 0xC0,
++                                                  0x66, 0x90, 0x0F, 0x84, 0x8C, 0x01, 0x00, 0x00};
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
++void WsaEnableGfxstreamAstc()
++{
++    if (angle::GetEnvironmentVar("ANGLE_WSA_GUEST_ASTC") == "0")
++    {
++        return;
++    }
++    HMODULE gfxstream = GetModuleHandleW(L"gfxstream_backend.dll");
++    if (gfxstream == nullptr)
++    {
++        return;
++    }
++    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(gfxstream);
++    const auto *nt  = reinterpret_cast<const IMAGE_NT_HEADERS *>(
++        reinterpret_cast<const uint8_t *>(gfxstream) + dos->e_lfanew);
++    if (nt->OptionalHeader.SizeOfImage < kGfxstreamAstcGateRva + sizeof(kGfxstreamAstcGateOriginal))
++    {
++        return;
++    }
++    uint8_t *site = reinterpret_cast<uint8_t *>(gfxstream) + kGfxstreamAstcGateRva;
++    if (memcmp(site, kGfxstreamAstcGatePatched, sizeof(kGfxstreamAstcGatePatched)) == 0 ||
++        memcmp(site, kGfxstreamAstcGateOriginal, sizeof(kGfxstreamAstcGateOriginal)) != 0)
++    {
++        return;
++    }
++    uint8_t *patch = site + kGfxstreamAstcGatePatchOffset;
++    DWORD old      = 0;
++    if (VirtualProtect(patch, 4, PAGE_EXECUTE_READWRITE, &old))
++    {
++        memcpy(patch, kGfxstreamAstcGatePatched + kGfxstreamAstcGatePatchOffset, 4);
++        VirtualProtect(patch, 4, old, &old);
++        FlushInstructionCache(GetCurrentProcess(), patch, 4);
++        WSA_TRACE("gfxstream advertises ASTC when its CPU decoder is available");
++    }
++}
++#pragma clang diagnostic pop
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
++
++// WSA-Next (mugimido fork): time gfxstream's CPU ASTC decoder (only while the perf trace is on,
++// see WsaPerfTrace.h). The decoder is reached through the vtable of AstcCpuDecompressorImpl
++// (RVA 0x457ad8 in WSA 2407.40000.4.0); slot 2 (+0x10) is decompress(width, height, blockWidth,
++// blockHeight, data, dataSize, output), which returns 0 on success. Its two callers pass those
++// seven arguments: 0x3146c0 (call at 0x31477a) and AstcTexture's per-mip upload loop 0x1c8a30
++// (call at 0x1c8ee5). The slot is replaced with a function of the same signature that
++// times the original, after checking that it still points to the original (RVA 0x1c0e90).
++constexpr uint32_t kGfxstreamAstcVtableRva     = 0x457ad8;
++constexpr uint32_t kGfxstreamAstcDecompressRva = 0x1c0e90;
++using AstcDecompressFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t,
++                                     const uint8_t *, size_t, uint8_t *);
++AstcDecompressFn gGfxstreamAstcDecompress = nullptr;
++
++// WSA-Next (mugimido fork): decode with ANGLE's astcenc on more threads instead of gfxstream's
++// two (ANGLE_WSA_ASTC_THREADS, default 4: the four physical cores; helpers run below normal
++// priority). ANGLE_WSA_ASTC_DECODER=gfxstream keeps gfxstream's decoder.
++// ANGLE's astcenc (5.x) decodes to 8 bits the way GPUs do (the 16-bit value truncated), where
++// gfxstream's older astcenc rounds, so texels may differ by 1 of 255; nothing else may differ.
++// Each block size is checked on its first kWsaAstcVerifyPerBlockSize images: both decoders run,
++// gfxstream's output is used, and the two must agree within 1 per channel. Any larger difference
++// switches back to gfxstream's decoder for good.
++constexpr uint32_t kWsaAstcVerifyPerBlockSize = 4;
++std::atomic<bool> gWsaAstcUseOwn{false};
++std::atomic<uint8_t> gWsaAstcVerified[16][16] = {};
++uint32_t gWsaAstcThreads = 4;
++std::mutex gWsaAstcVerifyMutex;
++
++bool WsaCpuHasAvx2F16cPopcnt()
++{
++    int info[4] = {};
++    __cpuid(info, 0);
++    if (info[0] < 7)
++    {
++        return false;
++    }
++    __cpuid(info, 1);
++    const bool sse41   = (info[2] & (1 << 19)) != 0;
++    const bool popcnt  = (info[2] & (1 << 23)) != 0;
++    const bool osxsave = (info[2] & (1 << 27)) != 0;
++    const bool avx     = (info[2] & (1 << 28)) != 0;
++    const bool f16c    = (info[2] & (1 << 29)) != 0;
++    __cpuidex(info, 7, 0);
++    const bool avx2       = (info[1] & (1 << 5)) != 0;
++    const bool ymmEnabled = osxsave && (_xgetbv(0) & 0x6) == 0x6;
++    return sse41 && popcnt && avx && f16c && avx2 && ymmEnabled;
++}
++
++bool WsaAstcCloseEnough(const uint8_t *a, const uint8_t *b, size_t bytes)
++{
++    for (size_t i = 0; i < bytes; ++i)
++    {
++        const int d = static_cast<int>(a[i]) - static_cast<int>(b[i]);
++        if (d > 1 || d < -1)
++        {
++            return false;
++        }
++    }
++    return true;
++}
++
++int32_t WsaTimedAstcDecompress(void *self,
++                               uint32_t width,
++                               uint32_t height,
++                               uint32_t blockWidth,
++                               uint32_t blockHeight,
++                               const uint8_t *data,
++                               size_t dataSize,
++                               uint8_t *output)
++{
++    const uint64_t start = angle::wsa_perf::Now();
++    int32_t result       = 0;
++    const bool knownSize = blockWidth < 16 && blockHeight < 16;
++    if (!gWsaAstcUseOwn.load(std::memory_order_relaxed) || !knownSize)
++    {
++        result = gGfxstreamAstcDecompress(self, width, height, blockWidth, blockHeight, data,
++                                          dataSize, output);
++    }
++    else if (gWsaAstcVerified[blockWidth][blockHeight].load(std::memory_order_relaxed) >=
++             kWsaAstcVerifyPerBlockSize)
++    {
++        result = angle::WsaDecompressAstc(gWsaAstcThreads, width, height, blockWidth, blockHeight,
++                                          data, dataSize, output);
++        if (result != 0)
++        {
++            // Let gfxstream's decoder produce (or report) this image.
++            result = gGfxstreamAstcDecompress(self, width, height, blockWidth, blockHeight, data,
++                                              dataSize, output);
++        }
++    }
++    else
++    {
++        std::lock_guard<std::mutex> lock(gWsaAstcVerifyMutex);
++        const size_t bytes = static_cast<size_t>(width) * height * 4;
++        std::vector<uint8_t> own(bytes);
++        const int32_t ownResult = angle::WsaDecompressAstc(
++            gWsaAstcThreads, width, height, blockWidth, blockHeight, data, dataSize, own.data());
++        result = gGfxstreamAstcDecompress(self, width, height, blockWidth, blockHeight, data,
++                                          dataSize, output);
++        if (result == 0)
++        {
++            const bool same =
++                ownResult == 0 && WsaAstcCloseEnough(own.data(), output, bytes);
++            angle::wsa_perf::Record(same ? angle::wsa_perf::Cat::AstcVerifyOk
++                                         : angle::wsa_perf::Cat::AstcVerifyBad,
++                                    angle::wsa_perf::Now(), width, height,
++                                    blockWidth * 16 + blockHeight);
++            if (same)
++            {
++                gWsaAstcVerified[blockWidth][blockHeight].fetch_add(1, std::memory_order_relaxed);
++            }
++            else
++            {
++                gWsaAstcUseOwn.store(false, std::memory_order_relaxed);
++            }
++        }
++    }
++    angle::wsa_perf::Record(angle::wsa_perf::Cat::AstcDecode, start, width, height,
++                            blockWidth * 16 + blockHeight);
++    return result;
++}
++
++void WsaHookGfxstreamAstcDecode()
++{
++    if (gGfxstreamAstcDecompress != nullptr)
++    {
++        return;
++    }
++    const std::string decoder = angle::GetEnvironmentVar("ANGLE_WSA_ASTC_DECODER");
++    const bool ownDecoder =
++        decoder != "gfxstream" && WsaCpuHasAvx2F16cPopcnt() && angle::WsaAstcAvailable();
++    if (!ownDecoder && !angle::wsa_perf::Enabled())
++    {
++        return;  // nothing to do in the slot: keep gfxstream's own call
++    }
++    const std::string threads = angle::GetEnvironmentVar("ANGLE_WSA_ASTC_THREADS");
++    if (!threads.empty())
++    {
++        gWsaAstcThreads = static_cast<uint32_t>(std::clamp(atoi(threads.c_str()), 1, 16));
++    }
++    HMODULE gfxstream = GetModuleHandleW(L"gfxstream_backend.dll");
++    if (gfxstream == nullptr)
++    {
++        return;
++    }
++    uint8_t *base   = reinterpret_cast<uint8_t *>(gfxstream);
++    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
++    const auto *nt  = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
++    if (nt->OptionalHeader.SizeOfImage < kGfxstreamAstcVtableRva + 0x20 ||
++        memcmp(base + kGfxstreamAstcGateRva, kGfxstreamAstcGateOriginal, 6) != 0)
++    {
++        return;
++    }
++    auto *slot = reinterpret_cast<uintptr_t *>(base + kGfxstreamAstcVtableRva + 0x10);
++    if (*slot != reinterpret_cast<uintptr_t>(base + kGfxstreamAstcDecompressRva))
++    {
++        return;
++    }
++    gGfxstreamAstcDecompress = reinterpret_cast<AstcDecompressFn>(*slot);
++    DWORD old                = 0;
++    if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old))
++    {
++        gWsaAstcUseOwn.store(ownDecoder, std::memory_order_relaxed);
++        *slot = reinterpret_cast<uintptr_t>(&WsaTimedAstcDecompress);
++        VirtualProtect(slot, sizeof(*slot), old, &old);
++    }
++    else
++    {
++        gGfxstreamAstcDecompress = nullptr;
++    }
++}
++#pragma clang diagnostic pop
+ #endif  // defined(ANGLE_WSA_VULKAN_FOR_D3D11_DEVICE)
+ 
+ }  // anonymous namespace
+@@ -1144,6 +1385,11 @@ Display *Display::GetDisplayFromDevice(Device *device, const AttributeMap &attri
+     {
+         rx::DisplayImpl *impl = nullptr;
+ #if defined(ANGLE_WSA_VULKAN_FOR_D3D11_DEVICE)
++        if (device->getExtensions().deviceD3D11)
++        {
++            WsaEnableGfxstreamAstc();
++            WsaHookGfxstreamAstcDecode();
++        }
+         if (device->getExtensions().deviceD3D11 && WsaWantsVulkanForD3D11Device() &&
+             rx::IsVulkanWin32DisplayAvailable())
+         {
+diff --git a/src/libANGLE/WsaPerfTrace.cpp b/src/libANGLE/WsaPerfTrace.cpp
+new file mode 100644
+index 0000000000..1645e5807a
+--- /dev/null
++++ b/src/libANGLE/WsaPerfTrace.cpp
+@@ -0,0 +1,223 @@
++//
++// WSA-Next (mugimido fork): see WsaPerfTrace.h.
++//
++
++#include "libANGLE/WsaPerfTrace.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "common/platform.h"
++#include "common/system_utils.h"
++
++#if defined(ANGLE_PLATFORM_WINDOWS)
++#    include <windows.h>
++#endif
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
++
++namespace angle
++{
++namespace wsa_perf
++{
++#if defined(ANGLE_PLATFORM_WINDOWS)
++namespace
++{
++constexpr size_t kCount           = static_cast<size_t>(Cat::Count);
++constexpr const char *kNames[kCount] = {
++    "astc_decode", "compressed_upload", "tex_upload", "tex_storage", "shader_compile",
++    "program_link", "status_query", "program_binary", "flush", "finish", "lock_wait", "astc_verify_ok", "astc_verify_bad"};
++constexpr double kSlowMs        = 50.0;
++constexpr size_t kMaxSlowPerSec = 2000;
++
++struct Counter
++{
++    std::atomic<uint64_t> calls{0};
++    std::atomic<uint64_t> ticks{0};
++    std::atomic<uint64_t> maxTicks{0};
++};
++
++struct SlowEvent
++{
++    uint64_t endUnixMs;
++    double ms;
++    uint32_t thread;
++    Cat category;
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;
++};
++
++struct State
++{
++    std::atomic<bool> enabled{false};
++    double ticksPerMs = 1.0;
++    Counter counters[kCount];
++    std::mutex slowMutex;
++    std::vector<SlowEvent> slow;
++    FILE *summary = nullptr;
++    FILE *slowFile = nullptr;
++};
++
++State &GetState()
++{
++    static State *state = new State();
++    return *state;
++}
++
++uint64_t UnixMs()
++{
++    FILETIME ft;
++    GetSystemTimePreciseAsFileTime(&ft);
++    const uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
++    return t / 10000 - 11644473600000ull;
++}
++
++void WriterLoop()
++{
++    State &s = GetState();
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++    std::vector<SlowEvent> slow;
++    for (;;)
++    {
++        Sleep(1000);
++        const uint64_t now = UnixMs();
++        fprintf(s.summary, "%llu", static_cast<unsigned long long>(now));
++        for (size_t i = 0; i < kCount; ++i)
++        {
++            Counter &c           = s.counters[i];
++            const uint64_t calls = c.calls.exchange(0, std::memory_order_relaxed);
++            const uint64_t ticks = c.ticks.exchange(0, std::memory_order_relaxed);
++            const uint64_t maxT  = c.maxTicks.exchange(0, std::memory_order_relaxed);
++            fprintf(s.summary, ",%llu,%.2f,%.2f", static_cast<unsigned long long>(calls),
++                    static_cast<double>(ticks) / s.ticksPerMs,
++                    static_cast<double>(maxT) / s.ticksPerMs);
++        }
++        fprintf(s.summary, "\n");
++        fflush(s.summary);
++
++        {
++            std::lock_guard<std::mutex> lock(s.slowMutex);
++            slow.swap(s.slow);
++        }
++        for (const SlowEvent &e : slow)
++        {
++            fprintf(s.slowFile, "%llu,%s,%.2f,%u,%u,%u,0x%x\n",
++                    static_cast<unsigned long long>(e.endUnixMs),
++                    kNames[static_cast<size_t>(e.category)], e.ms, e.thread, e.width, e.height,
++                    e.format);
++        }
++        if (!slow.empty())
++        {
++            fflush(s.slowFile);
++            slow.clear();
++        }
++    }
++}
++
++void Start()
++{
++    State &s = GetState();
++    const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
++    if (base.empty())
++    {
++        return;
++    }
++    const std::wstring dir = angle::Widen(base + "\\WSA-Next\\angle-trace");
++    const DWORD attributes = GetFileAttributesW(dir.c_str());
++    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
++    {
++        return;
++    }
++    SYSTEMTIME st;
++    GetLocalTime(&st);
++    wchar_t stamp[64];
++    swprintf(stamp, 64, L"%04u%02u%02u-%02u%02u%02u-%lu", st.wYear, st.wMonth, st.wDay, st.wHour,
++             st.wMinute, st.wSecond, ::GetCurrentProcessId());
++    s.summary  = _wfopen((dir + L"\\trace-" + stamp + L".csv").c_str(), L"w");
++    s.slowFile = _wfopen((dir + L"\\slow-" + stamp + L".csv").c_str(), L"w");
++    if (s.summary == nullptr || s.slowFile == nullptr)
++    {
++        return;
++    }
++    fprintf(s.summary, "unix_ms");
++    for (size_t i = 0; i < kCount; ++i)
++    {
++        fprintf(s.summary, ",%s_n,%s_ms,%s_max_ms", kNames[i], kNames[i], kNames[i]);
++    }
++    fprintf(s.summary, "\n");
++    fprintf(s.slowFile, "end_unix_ms,category,ms,thread,width,height,format\n");
++    fflush(s.summary);
++    fflush(s.slowFile);
++
++    LARGE_INTEGER frequency;
++    QueryPerformanceFrequency(&frequency);
++    s.ticksPerMs = static_cast<double>(frequency.QuadPart) / 1000.0;
++    s.enabled.store(true, std::memory_order_release);
++    std::thread(WriterLoop).detach();
++}
++}  // namespace
++
++bool Enabled()
++{
++    static std::once_flag once;
++    std::call_once(once, Start);
++    return GetState().enabled.load(std::memory_order_relaxed);
++}
++
++uint64_t Now()
++{
++    LARGE_INTEGER counter;
++    QueryPerformanceCounter(&counter);
++    return static_cast<uint64_t>(counter.QuadPart);
++}
++
++void Record(Cat category, uint64_t startTicks, uint32_t width, uint32_t height, uint32_t format)
++{
++    State &s = GetState();
++    if (!s.enabled.load(std::memory_order_relaxed) || category >= Cat::Count)
++    {
++        return;
++    }
++    const uint64_t ticks = Now() - startTicks;
++    Counter &c           = s.counters[static_cast<size_t>(category)];
++    c.calls.fetch_add(1, std::memory_order_relaxed);
++    c.ticks.fetch_add(ticks, std::memory_order_relaxed);
++    uint64_t previous = c.maxTicks.load(std::memory_order_relaxed);
++    while (ticks > previous &&
++           !c.maxTicks.compare_exchange_weak(previous, ticks, std::memory_order_relaxed))
++    {
++    }
++    const double ms = static_cast<double>(ticks) / s.ticksPerMs;
++    if (ms >= kSlowMs)
++    {
++        std::lock_guard<std::mutex> lock(s.slowMutex);
++        if (s.slow.size() < kMaxSlowPerSec)
++        {
++            s.slow.push_back(SlowEvent{UnixMs(), ms, ::GetCurrentThreadId(), category, width, height,
++                                       format});
++        }
++    }
++}
++#else
++bool Enabled()
++{
++    return false;
++}
++uint64_t Now()
++{
++    return 0;
++}
++void Record(Cat, uint64_t, uint32_t, uint32_t, uint32_t) {}
++#endif  // defined(ANGLE_PLATFORM_WINDOWS)
++}  // namespace wsa_perf
++}  // namespace angle
++
++#pragma clang diagnostic pop
+diff --git a/src/libANGLE/WsaPerfTrace.h b/src/libANGLE/WsaPerfTrace.h
+new file mode 100644
+index 0000000000..960452119b
+--- /dev/null
++++ b/src/libANGLE/WsaPerfTrace.h
+@@ -0,0 +1,94 @@
++//
++// WSA-Next (mugimido fork): where the time goes when WSA's gfxstream feeds a guest app to ANGLE.
++//
++// Off unless the directory %LOCALAPPDATA%\WSA-Next\angle-trace exists when the first GL call is
++// timed (create it before WSA starts, delete it to stop). Then every second one CSV line is
++// written to trace-<date>-<time>-<pid>.csv in that directory: for each category the number of
++// calls, their total and their longest time in ms, measured on the calling (gfxstream render)
++// thread; the wait for the share group's lock (gfxstream's render threads share one) is counted
++// apart as lock_wait. Calls of 50 ms or more are also listed one by one in slow-<...>.csv with their size and
++// format. Cost when off: one load of a flag per timed call.
++//
++
++#ifndef LIBANGLE_WSAPERFTRACE_H_
++#define LIBANGLE_WSAPERFTRACE_H_
++
++#include <cstdint>
++
++namespace angle
++{
++namespace wsa_perf
++{
++enum class Cat : uint8_t
++{
++    AstcDecode,           // gfxstream's CPU ASTC decoder (one mip level)
++    CompressedTexUpload,  // glCompressedTex(Sub)Image2D/3D
++    TexUpload,            // glTex(Sub)Image2D/3D
++    TexStorage,           // glTexStorage2D
++    ShaderCompile,        // glCompileShader
++    ProgramLink,          // glLinkProgram
++    StatusQuery,          // glGetShaderiv / glGetProgramiv (can wait for a compile or link)
++    ProgramBinary,        // glProgramBinary
++    Flush,                // glFlush
++    Finish,               // glFinish
++    LockWait,             // waiting for the share group's lock in any of the calls above
++    AstcVerifyOk,         // the fork's ASTC decoder matched gfxstream's on an image
++    AstcVerifyBad,        // ... and did not: back to gfxstream's decoder
++    Count,
++};
++
++bool Enabled();
++uint64_t Now();
++void Record(Cat category, uint64_t startTicks, uint32_t width, uint32_t height, uint32_t format);
++
++class Scope final
++{
++  public:
++    explicit Scope(Cat category) : Scope(category, 0, 0, 0) {}
++    Scope(Cat category, uint32_t width, uint32_t height, uint32_t format)
++        : mCategory(category),
++          mWidth(width),
++          mHeight(height),
++          mFormat(format),
++          mStart(Enabled() ? Now() : 0)
++    {}
++    // Call right after the share-group lock is taken: the wait goes to LockWait, and the
++    // call's own category counts only the time spent with the lock held.
++    void markLocked()
++    {
++        if (mStart != 0)
++        {
++            Record(Cat::LockWait, mStart, mWidth, mHeight, static_cast<uint32_t>(mCategory));
++            mStart = Now();
++        }
++    }
++    ~Scope()
++    {
++        if (mStart != 0)
++        {
++            Record(mCategory, mStart, mWidth, mHeight, mFormat);
++        }
++    }
++    Scope(const Scope &)            = delete;
++    Scope &operator=(const Scope &) = delete;
++
++  private:
++    Cat mCategory;
++    uint32_t mWidth;
++    uint32_t mHeight;
++    uint32_t mFormat;
++    uint64_t mStart;
++};
++}  // namespace wsa_perf
++}  // namespace angle
++
++#define WSA_PERF_LOCKED() wsaPerfScope.markLocked()
++#define WSA_PERF_SCOPE(category) \
++    ::angle::wsa_perf::Scope wsaPerfScope(::angle::wsa_perf::Cat::category)
++#define WSA_PERF_SCOPE_SIZE(category, width, height, format)                                \
++    ::angle::wsa_perf::Scope wsaPerfScope(::angle::wsa_perf::Cat::category,                 \
++                                          static_cast<uint32_t>(width),                     \
++                                          static_cast<uint32_t>(height),                    \
++                                          static_cast<uint32_t>(format))
++
++#endif  // LIBANGLE_WSAPERFTRACE_H_
+diff --git a/src/libGLESv2.gni b/src/libGLESv2.gni
+index edd1e0b4f5..a1743b5270 100644
+--- a/src/libGLESv2.gni
++++ b/src/libGLESv2.gni
+@@ -262,6 +262,7 @@ libangle_includes = [
+ libangle_headers = [
+   "src/libANGLE/AttributeMap.h",
+   "src/libANGLE/BlobCache.h",
++  "src/libANGLE/WsaPerfTrace.h",
+   "src/libANGLE/Buffer.h",
+   "src/libANGLE/Caps.h",
+   "src/libANGLE/CLBitField.h",
+@@ -414,6 +415,7 @@ libangle_headers = [
+ libangle_sources = [
+   "src/libANGLE/AttributeMap.cpp",
+   "src/libANGLE/BlobCache.cpp",
++  "src/libANGLE/WsaPerfTrace.cpp",
+   "src/libANGLE/Buffer.cpp",
+   "src/libANGLE/Caps.cpp",
+   "src/libANGLE/Compiler.cpp",
+diff --git a/src/libGLESv2/entry_points_gles_2_0_autogen.cpp b/src/libGLESv2/entry_points_gles_2_0_autogen.cpp
+index 8616b080aa..5a7096b5af 100644
+--- a/src/libGLESv2/entry_points_gles_2_0_autogen.cpp
++++ b/src/libGLESv2/entry_points_gles_2_0_autogen.cpp
+@@ -14,6 +14,7 @@
+ #include "common/entry_points_enum_autogen.h"
+ #include "common/gl_enum_utils.h"
+ #include "libANGLE/Context.h"
++#include "libANGLE/WsaPerfTrace.h"
+ #include "libANGLE/Context.inl.h"
+ #include "libANGLE/capture/capture_gles_2_0_autogen.h"
+ #include "libANGLE/context_private_call.inl.h"
+@@ -879,6 +880,7 @@ void GL_APIENTRY GL_ColorMask(GLboolean red, GLboolean green, GLboolean blue, GL
+ 
+ void GL_APIENTRY GL_CompileShader(GLuint shader)
+ {
++    WSA_PERF_SCOPE(ShaderCompile);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -888,6 +890,7 @@ void GL_APIENTRY GL_CompileShader(GLuint shader)
+     {
+         ShaderProgramID shaderPacked = PackParam<ShaderProgramID>(shader);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -929,6 +932,7 @@ void GL_APIENTRY GL_CompressedTexImage2D(GLenum target,
+                                          GLsizei imageSize,
+                                          const void *data)
+ {
++    WSA_PERF_SCOPE_SIZE(CompressedTexUpload, width, height, internalformat);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(EVENT(context, GLCompressedTexImage2D,
+@@ -943,6 +947,7 @@ void GL_APIENTRY GL_CompressedTexImage2D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -984,6 +989,7 @@ void GL_APIENTRY GL_CompressedTexSubImage2D(GLenum target,
+                                             GLsizei imageSize,
+                                             const void *data)
+ {
++    WSA_PERF_SCOPE_SIZE(CompressedTexUpload, width, height, format);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -998,6 +1004,7 @@ void GL_APIENTRY GL_CompressedTexSubImage2D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -1945,6 +1952,7 @@ void GL_APIENTRY GL_EnableVertexAttribArray(GLuint index)
+ 
+ void GL_APIENTRY GL_Finish()
+ {
++    WSA_PERF_SCOPE(Finish);
+     WSA_TRACE("  glFinish");
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+@@ -1953,6 +1961,7 @@ void GL_APIENTRY GL_Finish()
+     if (ANGLE_LIKELY(context != nullptr))
+     {
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -1982,6 +1991,7 @@ void GL_APIENTRY GL_Finish()
+ 
+ void GL_APIENTRY GL_Flush()
+ {
++    WSA_PERF_SCOPE(Flush);
+     WSA_TRACE("  glFlush");
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+@@ -1990,6 +2000,7 @@ void GL_APIENTRY GL_Flush()
+     if (ANGLE_LIKELY(context != nullptr))
+     {
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -2905,6 +2916,7 @@ void GL_APIENTRY GL_GetProgramInfoLog(GLuint program,
+ 
+ void GL_APIENTRY GL_GetProgramiv(GLuint program, GLenum pname, GLint *params)
+ {
++    WSA_PERF_SCOPE_SIZE(StatusQuery, 0, 0, pname);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -2916,6 +2928,7 @@ void GL_APIENTRY GL_GetProgramiv(GLuint program, GLenum pname, GLint *params)
+     {
+         ShaderProgramID programPacked = PackParam<ShaderProgramID>(program);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -3145,6 +3158,7 @@ void GL_APIENTRY GL_GetShaderSource(GLuint shader, GLsizei bufSize, GLsizei *len
+ 
+ void GL_APIENTRY GL_GetShaderiv(GLuint shader, GLenum pname, GLint *params)
+ {
++    WSA_PERF_SCOPE_SIZE(StatusQuery, 0, 0, pname);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -3157,6 +3171,7 @@ void GL_APIENTRY GL_GetShaderiv(GLuint shader, GLenum pname, GLint *params)
+         ShaderProgramID shaderPacked = PackParam<ShaderProgramID>(shader);
+         ShaderParameter pnamePacked  = PackParam<ShaderParameter>(pname);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -4015,6 +4030,7 @@ void GL_APIENTRY GL_LineWidth(GLfloat width)
+ 
+ void GL_APIENTRY GL_LinkProgram(GLuint program)
+ {
++    WSA_PERF_SCOPE(ProgramLink);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -4024,6 +4040,7 @@ void GL_APIENTRY GL_LinkProgram(GLuint program)
+     {
+         ShaderProgramID programPacked = PackParam<ShaderProgramID>(program);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -4718,6 +4735,7 @@ void GL_APIENTRY GL_TexImage2D(GLenum target,
+                                GLenum type,
+                                const void *pixels)
+ {
++    WSA_PERF_SCOPE_SIZE(TexUpload, width, height, format);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -4732,6 +4750,7 @@ void GL_APIENTRY GL_TexImage2D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -4939,6 +4958,7 @@ void GL_APIENTRY GL_TexSubImage2D(GLenum target,
+                                   GLenum type,
+                                   const void *pixels)
+ {
++    WSA_PERF_SCOPE_SIZE(TexUpload, width, height, format);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -4953,6 +4973,7 @@ void GL_APIENTRY GL_TexSubImage2D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+diff --git a/src/libGLESv2/entry_points_gles_3_0_autogen.cpp b/src/libGLESv2/entry_points_gles_3_0_autogen.cpp
+index 7c5b5d09ce..bdffe955a6 100644
+--- a/src/libGLESv2/entry_points_gles_3_0_autogen.cpp
++++ b/src/libGLESv2/entry_points_gles_3_0_autogen.cpp
+@@ -13,6 +13,7 @@
+ #include "common/entry_points_enum_autogen.h"
+ #include "common/gl_enum_utils.h"
+ #include "libANGLE/Context.h"
++#include "libANGLE/WsaPerfTrace.h"
+ #include "libANGLE/Context.inl.h"
+ #include "libANGLE/capture/capture_gles_3_0_autogen.h"
+ #include "libANGLE/context_private_call.inl.h"
+@@ -642,6 +643,7 @@ void GL_APIENTRY GL_CompressedTexImage3D(GLenum target,
+                                          GLsizei imageSize,
+                                          const void *data)
+ {
++    WSA_PERF_SCOPE_SIZE(CompressedTexUpload, width, height, internalformat);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -656,6 +658,7 @@ void GL_APIENTRY GL_CompressedTexImage3D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -703,6 +706,7 @@ void GL_APIENTRY GL_CompressedTexSubImage3D(GLenum target,
+                                             GLsizei imageSize,
+                                             const void *data)
+ {
++    WSA_PERF_SCOPE_SIZE(CompressedTexUpload, width, height, format);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(EVENT(
+@@ -717,6 +721,7 @@ void GL_APIENTRY GL_CompressedTexSubImage3D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -3310,6 +3315,7 @@ void GL_APIENTRY GL_ProgramBinary(GLuint program,
+                                   const void *binary,
+                                   GLsizei length)
+ {
++    WSA_PERF_SCOPE(ProgramBinary);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(EVENT(context, GLProgramBinary,
+@@ -3322,6 +3328,7 @@ void GL_APIENTRY GL_ProgramBinary(GLuint program,
+     {
+         ShaderProgramID programPacked = PackParam<ShaderProgramID>(program);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -3736,6 +3743,7 @@ void GL_APIENTRY GL_TexImage3D(GLenum target,
+                                GLenum type,
+                                const void *pixels)
+ {
++    WSA_PERF_SCOPE_SIZE(TexUpload, width, height, format);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(
+@@ -3750,6 +3758,7 @@ void GL_APIENTRY GL_TexImage3D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -3788,6 +3797,7 @@ void GL_APIENTRY GL_TexImage3D(GLenum target,
+ void GL_APIENTRY
+ GL_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height)
+ {
++    WSA_PERF_SCOPE_SIZE(TexStorage, width, height, internalformat);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(EVENT(
+@@ -3800,6 +3810,7 @@ GL_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei wi
+     {
+         TextureType targetPacked = PackParam<TextureType>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+@@ -3900,6 +3911,7 @@ void GL_APIENTRY GL_TexSubImage3D(GLenum target,
+                                   GLenum type,
+                                   const void *pixels)
+ {
++    WSA_PERF_SCOPE_SIZE(TexUpload, width, height, format);
+     ASSERT(!egl::Display::GetCurrentThreadUnlockedTailCall()->any());
+     Context *context = GetValidGlobalContext();
+     ANGLE_UNSAFE_TODO(EVENT(
+@@ -3914,6 +3926,7 @@ void GL_APIENTRY GL_TexSubImage3D(GLenum target,
+     {
+         TextureTarget targetPacked = PackParam<TextureTarget>(target);
+         SCOPED_SHARE_CONTEXT_LOCK(context);
++        WSA_PERF_LOCKED();
+         bool isCallValid = context->skipValidation();
+         if (!isCallValid)
+         {
+diff --git a/third_party/astc-encoder/BUILD.gn b/third_party/astc-encoder/BUILD.gn
+index 6a9799e4b0..9181a0a2bc 100644
+--- a/third_party/astc-encoder/BUILD.gn
++++ b/third_party/astc-encoder/BUILD.gn
+@@ -38,6 +38,25 @@ source_set("astcenc") {
+ 
+   defines = [ "ASTCENC_DECOMPRESS_ONLY=1" ]
+ 
++  # WSA-Next (mugimido fork): built for the AVX2 host it runs on (i7-1165G7). The fork's
++  # WsaDecompressAstc is only used after a CPUID check for AVX2, F16C and POPCNT; ANGLE's own
++  # ASTC fallback and inline code shared with these files assume an AVX2 CPU too, so this build
++  # of libGLESv2.dll is for AVX2 hosts only.
++  if (is_win && target_cpu == "x64") {
++    defines += [
++      "ASTCENC_SSE=41",
++      "ASTCENC_AVX=2",
++      "ASTCENC_POPCNT=1",
++      "ASTCENC_F16C=1",
++    ]
++    cflags = [
++      "/clang:-msse4.1",
++      "/clang:-mavx2",
++      "/clang:-mpopcnt",
++      "/clang:-mf16c",
++    ]
++  }
++
+   # To improve performance on debug builds, enable optimization for them.
+   if (is_debug) {
+     configs += [ "//build/config/compiler:optimize" ]

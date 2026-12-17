@@ -12,7 +12,8 @@ boot Android, report OpenGL ES 3.1 and ASTC, and run the game.
   2. `angle-chromium-8037-vulkan-d3d11-interop.patch`
   3. `angle-chromium-8037-context-init-errors.patch`
   4. `angle-chromium-8037-egl-trace.patch`
-  5. `angle-chromium-8037-mugimido-disk-cache-astc.patch` (this fork)
+  5. `angle-chromium-8037-mugimido.patch` (this fork: disk blob cache, guest ASTC, multithreaded
+     ASTC decode, perf trace; AVX2 hosts only)
 
 ## Toolchain adjustments (local, not patches)
 
@@ -48,3 +49,17 @@ A WSA-Next update overwrites these DLLs.
 
 - `ANGLE_WSA_DISK_CACHE=0`: no disk blob cache. `ANGLE_WSA_DISK_CACHE_DIR`: other directory.
 - `ANGLE_WSA_GUEST_ASTC=0`: do not patch gfxstream's ASTC gate in memory.
+- `ANGLE_WSA_ASTC_DECODER=gfxstream`: decode ASTC with gfxstream's own 2-thread decoder.
+- `ANGLE_WSA_ASTC_THREADS=<n>`: threads for the fork's decoder (default 4).
+- Directory `%LOCALAPPDATA%\WSA-Next\angle-trace` present at WSA start: per-second timing CSVs there.
+
+## Measured (2026-12-17, same game, normal play)
+
+| | gfxstream decoder (2 threads) | fork decoder (4 threads) |
+|---|---|---|
+| ASTC images decoded | 3,103 | 2,963 |
+| total decode time | 50.8 s | 13.8 s |
+| average per image | 16.4 ms | 4.6 ms |
+| decodes of 50 ms or more | 197, median 150 ms | 49, median 62 ms |
+
+The fork decoder's output matched gfxstream's within 1/255 on every checked image (12 of 12).
