@@ -23,7 +23,7 @@ are included or modified.
   developer mode, adb, Google Play registration, game install, Oww install), start the game, WSA on/off,
   update check, cache and settings management, Oww install/restore (elevates only for the copy).
   Korean user guide: `tools/launcher-rs/README-사용법.md`. The fork's own parts are called "Oww".
-- Older: `tools/launcher` (C# WinForms, superseded), `tools/installer/install.ps1` (script installer).
+- `tools/installer/install.ps1`: optional script installer (the launcher's first-run setup does the same).
 
 Measured on an i7-1165G7 / GTX 1650 Ti laptop (see `graphics/BUILD-mugimido.md`): ASTC decode
 50.8 s → 13.8 s per ~3,000 images; cached large images read in 13 ms; battle 23.7 → 39.0 fps with
