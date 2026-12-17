@@ -48,7 +48,7 @@ A WSA-Next update overwrites these DLLs.
 ## Switches
 
 Settings live in `%LOCALAPPDATA%\WSA-Next\mugimido.ini` (written by the launcher in
-`tools/launcher`, contract in `tools/launcher/SPEC.md`); the environment variables below
+`tools/launcher-rs`, contract in `tools/launcher-rs/SPEC.md`); the environment variables below
 override it. They take effect at the next WSA start.
 
 - `ANGLE_WSA_DISK_CACHE=0`: no disk blob cache. `ANGLE_WSA_DISK_CACHE_DIR`: other directory.
