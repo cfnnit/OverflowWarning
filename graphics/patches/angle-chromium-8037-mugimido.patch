@@ -10,6 +10,9 @@ context-init-errors, egl-trace). Builds only for AVX2 hosts (astcenc is compiled
   (ANGLE_WSA_GUEST_ASTC=0 off); gfxstream ASTC decoder slot replaced by WsaDecompressAstc (ANGLE astcenc,
   4 threads, helpers below normal priority; first 4 images per block size checked against gfxstream within
   1/255; ANGLE_WSA_ASTC_DECODER=gfxstream, ANGLE_WSA_ASTC_THREADS).
+* WsaTextureCache: decoded ASTC images of >= 1024x1024 kept in %LOCALAPPDATA%\WSA-Next\angle-texture-cache\v1
+  (per decoder, LRU, texture_cache_max_mb default 8192).
+* mugimido.ini (%LOCALAPPDATA%\WSA-Next) read once; environment variables override it.
 * WsaPerfTrace: per-second timings of decode/upload/compile/lock when %LOCALAPPDATA%\WSA-Next\angle-trace exists.
 
 diff --git a/src/image_util/AstcDecompressor.cpp b/src/image_util/AstcDecompressor.cpp
@@ -303,10 +306,10 @@ index 427f460c64..4b25d6c05a 100644
 +
  }  // namespace angle
 diff --git a/src/libANGLE/BlobCache.cpp b/src/libANGLE/BlobCache.cpp
-index b2f78073bb..545b101af0 100644
+index b2f78073bb..4ee5c8068c 100644
 --- a/src/libANGLE/BlobCache.cpp
 +++ b/src/libANGLE/BlobCache.cpp
-@@ -14,6 +14,348 @@
+@@ -14,6 +14,349 @@
  #include "libANGLE/histogram_macros.h"
  #include "platform/PlatformMethods.h"
  
@@ -321,6 +324,7 @@ index b2f78073bb..545b101af0 100644
 +
 +#include "common/angle_version_info.h"
 +#include "common/system_utils.h"
++#include "libANGLE/WsaPerfTrace.h"
 +
 +#if defined(ANGLE_PLATFORM_WINDOWS)
 +#    include <windows.h>
@@ -447,7 +451,7 @@ index b2f78073bb..545b101af0 100644
 +
 +    WsaDiskBlobCache()
 +    {
-+        if (angle::GetEnvironmentVar("ANGLE_WSA_DISK_CACHE") == "0")
++        if (!angle::wsa_config::GetBool("disk_cache", "ANGLE_WSA_DISK_CACHE", true))
 +        {
 +            return;
 +        }
@@ -655,7 +659,7 @@ index b2f78073bb..545b101af0 100644
  namespace egl
  {
  BlobCache::BlobCache(size_t maxCacheSizeBytes)
-@@ -26,6 +368,7 @@ void BlobCache::put(const gl::Context *context,
+@@ -26,6 +369,7 @@ void BlobCache::put(const gl::Context *context,
                      const BlobCache::Key &key,
                      angle::MemoryBuffer &&value)
  {
@@ -663,7 +667,7 @@ index b2f78073bb..545b101af0 100644
      if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
      {
          putApplication(context, key, value);
-@@ -90,53 +433,97 @@ bool BlobCache::get(const gl::Context *context,
+@@ -90,53 +434,97 @@ bool BlobCache::get(const gl::Context *context,
      // Look into the application's cache, if there is such a cache
      if (areBlobCacheFuncsSet() || (context && context->areBlobCacheFuncsSet()))
      {
@@ -795,7 +799,7 @@ index b2f78073bb..545b101af0 100644
  
  bool BlobCache::getAt(size_t index, const BlobCache::Key **keyOut, BlobCache::Value *valueOut)
  {
-@@ -181,6 +568,8 @@ BlobCache::GetAndDecompressResult BlobCache::getAndDecompress(
+@@ -181,6 +569,8 @@ BlobCache::GetAndDecompressResult BlobCache::getAndDecompress(
  
  void BlobCache::remove(const BlobCache::Key &key)
  {
@@ -822,7 +826,7 @@ index b8eed167d0..3867bdee63 100644
                               const BlobCache::Key **keyOut,
                               BlobCache::Value *valueOut);
 diff --git a/src/libANGLE/Display.cpp b/src/libANGLE/Display.cpp
-index cec3d51c91..f69d69d6e4 100644
+index cec3d51c91..287d78ca33 100644
 --- a/src/libANGLE/Display.cpp
 +++ b/src/libANGLE/Display.cpp
 @@ -9,6 +9,14 @@
@@ -840,16 +844,17 @@ index cec3d51c91..f69d69d6e4 100644
  #include "common/unsafe_buffers.h"
  
  #include <algorithm>
-@@ -26,6 +34,8 @@
+@@ -26,6 +34,9 @@
  #include "common/platform_helpers.h"
  #include "common/string_utils.h"
  #include "common/system_utils.h"
 +#include "libANGLE/WsaPerfTrace.h"
++#include "libANGLE/WsaTextureCache.h"
 +#include "image_util/AstcDecompressor.h"
  #include "common/tls.h"
  #include "common/utilities.h"
  #include "gpu_info_util/SystemInfo.h"
-@@ -980,6 +990,237 @@ void WsaRaiseGfxstreamGlesVersion()
+@@ -980,6 +991,254 @@ void WsaRaiseGfxstreamGlesVersion()
      }
  }
  #    pragma clang diagnostic pop
@@ -876,7 +881,7 @@ index cec3d51c91..f69d69d6e4 100644
 +#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
 +void WsaEnableGfxstreamAstc()
 +{
-+    if (angle::GetEnvironmentVar("ANGLE_WSA_GUEST_ASTC") == "0")
++    if (!angle::wsa_config::GetBool("guest_astc", "ANGLE_WSA_GUEST_ASTC", true))
 +    {
 +        return;
 +    }
@@ -982,8 +987,21 @@ index cec3d51c91..f69d69d6e4 100644
 +                               size_t dataSize,
 +                               uint8_t *output)
 +{
++    // Pixels of the decoder that would decode this image now (the fork's once its block size is
++    // verified, gfxstream's otherwise); the cache never mixes the two.
++    const bool ownNow = gWsaAstcUseOwn.load(std::memory_order_relaxed) && blockWidth < 16 &&
++                        blockHeight < 16 &&
++                        gWsaAstcVerified[blockWidth][blockHeight].load(std::memory_order_relaxed) >=
++                            kWsaAstcVerifyPerBlockSize;
++    angle::wsa_texture_cache::Key cacheKey;
++    if (angle::wsa_texture_cache::Lookup(ownNow ? 1 : 0, width, height, blockWidth, blockHeight,
++                                         data, dataSize, output, &cacheKey))
++    {
++        return 0;
++    }
 +    const uint64_t start = angle::wsa_perf::Now();
 +    int32_t result       = 0;
++    bool cacheOwnOutput  = false;  // whose pixels ended up in `output`
 +    const bool knownSize = blockWidth < 16 && blockHeight < 16;
 +    if (!gWsaAstcUseOwn.load(std::memory_order_relaxed) || !knownSize)
 +    {
@@ -995,6 +1013,7 @@ index cec3d51c91..f69d69d6e4 100644
 +    {
 +        result = angle::WsaDecompressAstc(gWsaAstcThreads, width, height, blockWidth, blockHeight,
 +                                          data, dataSize, output);
++        cacheOwnOutput = result == 0;
 +        if (result != 0)
 +        {
 +            // Let gfxstream's decoder produce (or report) this image.
@@ -1031,6 +1050,11 @@ index cec3d51c91..f69d69d6e4 100644
 +    }
 +    angle::wsa_perf::Record(angle::wsa_perf::Cat::AstcDecode, start, width, height,
 +                            blockWidth * 16 + blockHeight);
++    if (result == 0 && cacheOwnOutput == ownNow)
++    {
++        angle::wsa_texture_cache::Store(cacheKey, ownNow ? 1 : 0, width, height, blockWidth,
++                                        blockHeight, dataSize, output);
++    }
 +    return result;
 +}
 +
@@ -1040,18 +1064,16 @@ index cec3d51c91..f69d69d6e4 100644
 +    {
 +        return;
 +    }
-+    const std::string decoder = angle::GetEnvironmentVar("ANGLE_WSA_ASTC_DECODER");
++    const std::string decoder =
++        angle::wsa_config::Get("astc_decoder", "ANGLE_WSA_ASTC_DECODER", "fork");
 +    const bool ownDecoder =
 +        decoder != "gfxstream" && WsaCpuHasAvx2F16cPopcnt() && angle::WsaAstcAvailable();
-+    if (!ownDecoder && !angle::wsa_perf::Enabled())
++    if (!ownDecoder && !angle::wsa_perf::Enabled() && !angle::wsa_texture_cache::Enabled())
 +    {
 +        return;  // nothing to do in the slot: keep gfxstream's own call
 +    }
-+    const std::string threads = angle::GetEnvironmentVar("ANGLE_WSA_ASTC_THREADS");
-+    if (!threads.empty())
-+    {
-+        gWsaAstcThreads = static_cast<uint32_t>(std::clamp(atoi(threads.c_str()), 1, 16));
-+    }
++    gWsaAstcThreads = static_cast<uint32_t>(std::clamp<int64_t>(
++        angle::wsa_config::GetInt("astc_threads", "ANGLE_WSA_ASTC_THREADS", 4), 1, 16));
 +    HMODULE gfxstream = GetModuleHandleW(L"gfxstream_backend.dll");
 +    if (gfxstream == nullptr)
 +    {
@@ -1087,7 +1109,7 @@ index cec3d51c91..f69d69d6e4 100644
  #endif  // defined(ANGLE_WSA_VULKAN_FOR_D3D11_DEVICE)
  
  }  // anonymous namespace
-@@ -1144,6 +1385,11 @@ Display *Display::GetDisplayFromDevice(Device *device, const AttributeMap &attri
+@@ -1144,6 +1403,11 @@ Display *Display::GetDisplayFromDevice(Device *device, const AttributeMap &attri
      {
          rx::DisplayImpl *impl = nullptr;
  #if defined(ANGLE_WSA_VULKAN_FOR_D3D11_DEVICE)
@@ -1101,10 +1123,10 @@ index cec3d51c91..f69d69d6e4 100644
          {
 diff --git a/src/libANGLE/WsaPerfTrace.cpp b/src/libANGLE/WsaPerfTrace.cpp
 new file mode 100644
-index 0000000000..1645e5807a
+index 0000000000..9364409acd
 --- /dev/null
 +++ b/src/libANGLE/WsaPerfTrace.cpp
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,336 @@
 +//
 +// WSA-Next (mugimido fork): see WsaPerfTrace.h.
 +//
@@ -1114,6 +1136,7 @@ index 0000000000..1645e5807a
 +#include <algorithm>
 +#include <atomic>
 +#include <cstdio>
++#include <map>
 +#include <mutex>
 +#include <string>
 +#include <thread>
@@ -1140,7 +1163,7 @@ index 0000000000..1645e5807a
 +constexpr size_t kCount           = static_cast<size_t>(Cat::Count);
 +constexpr const char *kNames[kCount] = {
 +    "astc_decode", "compressed_upload", "tex_upload", "tex_storage", "shader_compile",
-+    "program_link", "status_query", "program_binary", "flush", "finish", "lock_wait", "astc_verify_ok", "astc_verify_bad"};
++    "program_link", "status_query", "program_binary", "flush", "finish", "lock_wait", "astc_verify_ok", "astc_verify_bad", "texture_cache_read"};
 +constexpr double kSlowMs        = 50.0;
 +constexpr size_t kMaxSlowPerSec = 2000;
 +
@@ -1325,15 +1348,127 @@ index 0000000000..1645e5807a
 +void Record(Cat, uint64_t, uint32_t, uint32_t, uint32_t) {}
 +#endif  // defined(ANGLE_PLATFORM_WINDOWS)
 +}  // namespace wsa_perf
++
++namespace wsa_config
++{
++namespace
++{
++const std::map<std::string, std::string> &Settings()
++{
++    static const std::map<std::string, std::string> *settings = [] {
++        auto *values           = new std::map<std::string, std::string>();
++        const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
++        if (base.empty())
++        {
++            return values;
++        }
++#if defined(ANGLE_PLATFORM_WINDOWS)
++        FILE *fp = _wfopen(angle::Widen(base + "\\WSA-Next\\mugimido.ini").c_str(), L"rb");
++#else
++        FILE *fp = fopen((base + "/WSA-Next/mugimido.ini").c_str(), "rb");
++#endif
++        if (fp == nullptr)
++        {
++            return values;
++        }
++        char line[512];
++        while (fgets(line, sizeof(line), fp) != nullptr)
++        {
++            std::string text(line);
++            const size_t hash = text.find('#');
++            if (hash != std::string::npos)
++            {
++                text.resize(hash);
++            }
++            const size_t eq = text.find('=');
++            if (eq == std::string::npos)
++            {
++                continue;
++            }
++            auto trim = [](std::string v) {
++                const char *ws = " \t\r\n\xEF\xBB\xBF";
++                const size_t b = v.find_first_not_of(ws);
++                if (b == std::string::npos)
++                {
++                    return std::string();
++                }
++                const size_t e = v.find_last_not_of(ws);
++                return v.substr(b, e - b + 1);
++            };
++            const std::string key = trim(text.substr(0, eq));
++            if (!key.empty())
++            {
++                (*values)[key] = trim(text.substr(eq + 1));
++            }
++        }
++        fclose(fp);
++        return values;
++    }();
++    return *settings;
++}
++}  // namespace
++
++std::string Get(const char *key, const char *envName, const char *defaultValue)
++{
++    if (envName != nullptr)
++    {
++        const std::string env = angle::GetEnvironmentVar(envName);
++        if (!env.empty())
++        {
++            return env;
++        }
++    }
++    const auto &settings = Settings();
++    const auto found     = settings.find(key);
++    return found != settings.end() && !found->second.empty() ? found->second
++                                                             : std::string(defaultValue);
++}
++
++bool GetBool(const char *key, const char *envName, bool defaultValue)
++{
++    std::string value = Get(key, envName, defaultValue ? "1" : "0");
++    for (char &ch : value)
++    {
++        ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
++    }
++    if (value == "0" || value == "false" || value == "off" || value == "no")
++    {
++        return false;
++    }
++    if (value == "1" || value == "true" || value == "on" || value == "yes")
++    {
++        return true;
++    }
++    return defaultValue;
++}
++
++int64_t GetInt(const char *key, const char *envName, int64_t defaultValue)
++{
++    const std::string value = Get(key, envName, "");
++    if (value.empty())
++    {
++        return defaultValue;
++    }
++    char *end         = nullptr;
++    const long long v = strtoll(value.c_str(), &end, 10);
++    return end != value.c_str() ? static_cast<int64_t>(v) : defaultValue;
++}
++
++std::string FolderPath(const char *name)
++{
++    const std::string base = angle::GetEnvironmentVar("LOCALAPPDATA");
++    return base.empty() ? std::string() : base + "\\WSA-Next\\" + name;
++}
++}  // namespace wsa_config
 +}  // namespace angle
 +
 +#pragma clang diagnostic pop
 diff --git a/src/libANGLE/WsaPerfTrace.h b/src/libANGLE/WsaPerfTrace.h
 new file mode 100644
-index 0000000000..960452119b
+index 0000000000..f6615a8766
 --- /dev/null
 +++ b/src/libANGLE/WsaPerfTrace.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,106 @@
 +//
 +// WSA-Next (mugimido fork): where the time goes when WSA's gfxstream feeds a guest app to ANGLE.
 +//
@@ -1350,6 +1485,7 @@ index 0000000000..960452119b
 +#define LIBANGLE_WSAPERFTRACE_H_
 +
 +#include <cstdint>
++#include <string>
 +
 +namespace angle
 +{
@@ -1370,6 +1506,7 @@ index 0000000000..960452119b
 +    LockWait,             // waiting for the share group's lock in any of the calls above
 +    AstcVerifyOk,         // the fork's ASTC decoder matched gfxstream's on an image
 +    AstcVerifyBad,        // ... and did not: back to gfxstream's decoder
++    TextureCacheRead,     // a decoded ASTC image read from the texture cache instead of decoding
 +    Count,
 +};
 +
@@ -1416,6 +1553,16 @@ index 0000000000..960452119b
 +    uint64_t mStart;
 +};
 +}  // namespace wsa_perf
++
++// WSA-Next (mugimido fork): settings from %LOCALAPPDATA%\WSA-Next\mugimido.ini (key=value lines,
++// '#' comments), read once; an environment variable of the given name overrides the file.
++namespace wsa_config
++{
++std::string Get(const char *key, const char *envName, const char *defaultValue);
++bool GetBool(const char *key, const char *envName, bool defaultValue);
++int64_t GetInt(const char *key, const char *envName, int64_t defaultValue);
++std::string FolderPath(const char *name);  // %LOCALAPPDATA%\WSA-Next\<name>
++}  // namespace wsa_config
 +}  // namespace angle
 +
 +#define WSA_PERF_LOCKED() wsaPerfScope.markLocked()
@@ -1428,23 +1575,574 @@ index 0000000000..960452119b
 +                                          static_cast<uint32_t>(format))
 +
 +#endif  // LIBANGLE_WSAPERFTRACE_H_
+diff --git a/src/libANGLE/WsaTextureCache.cpp b/src/libANGLE/WsaTextureCache.cpp
+new file mode 100644
+index 0000000000..084bc12bda
+--- /dev/null
++++ b/src/libANGLE/WsaTextureCache.cpp
+@@ -0,0 +1,477 @@
++//
++// WSA-Next (mugimido fork): see WsaTextureCache.h.
++//
++
++#include "libANGLE/WsaTextureCache.h"
++
++#include <algorithm>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "common/platform.h"
++#include "common/system_utils.h"
++#include "libANGLE/WsaPerfTrace.h"
++#include "xxhash.h"
++
++#if defined(ANGLE_PLATFORM_WINDOWS)
++#    include <windows.h>
++#endif
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage-in-libc-call"
++
++namespace angle
++{
++namespace wsa_texture_cache
++{
++#if defined(ANGLE_PLATFORM_WINDOWS)
++namespace
++{
++constexpr char kMagic[8]               = {'W', 'S', 'A', 'T', 'E', 'X', '0', '2'};
++constexpr uint64_t kMaxQueuedBytes     = 512ull << 20;
++constexpr uint64_t kMaxImageBytes      = 8192ull * 8192ull * 4ull;
++
++struct Header
++{
++    char magic[8];
++    uint32_t width;
++    uint32_t height;
++    uint32_t blockWidth;
++    uint32_t blockHeight;
++    uint32_t decoder;       // 0 = gfxstream's decoder, 1 = the fork's
++    uint32_t reserved;
++    uint64_t dataSize;      // compressed size, part of the identity
++    uint64_t pixelBytes;    // width * height * 4
++    uint64_t pixelHash;     // XXH3-64 of the decoded pixels
++};
++
++struct Job
++{
++    std::wstring file;
++    Header header;
++    std::vector<uint8_t> pixels;
++};
++
++class Cache final
++{
++  public:
++    static Cache &Get()
++    {
++        static Cache *cache = new Cache();
++        return *cache;
++    }
++
++    bool enabled() const { return mEnabled; }
++    uint64_t minPixels() const { return mMinPixels; }
++
++    Key keyFor(uint32_t decoder,
++               uint32_t width,
++               uint32_t height,
++               uint32_t blockWidth,
++               uint32_t blockHeight,
++               const uint8_t *data,
++               size_t dataSize) const
++    {
++        const uint64_t seed = (static_cast<uint64_t>(width) << 40) ^
++                              (static_cast<uint64_t>(height) << 16) ^ (blockWidth << 8) ^
++                              blockHeight ^ (static_cast<uint64_t>(dataSize) << 3) ^
++                              (static_cast<uint64_t>(decoder) << 62);
++        const XXH128_hash_t hash = XXH3_128bits_withSeed(data, dataSize, seed);
++        Key key;
++        key.valid = true;
++        key.high  = hash.high64;
++        key.low   = hash.low64;
++        return key;
++    }
++
++    std::wstring fileFor(const Key &key) const
++    {
++        wchar_t name[40];
++        swprintf(name, 40, L"%016llx%016llx.tex", static_cast<unsigned long long>(key.high),
++                 static_cast<unsigned long long>(key.low));
++        return mDirW + L"\\" + name;
++    }
++
++    bool lookup(const std::wstring &file, const Header &expect, uint8_t *output)
++    {
++        HANDLE h = CreateFileW(file.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES,
++                               FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++                               FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++        if (h == INVALID_HANDLE_VALUE)
++        {
++            return false;
++        }
++        Header header = {};
++        bool ok       = ReadAll(h, &header, sizeof(header)) &&
++                  memcmp(header.magic, kMagic, sizeof(kMagic)) == 0 &&
++                  header.width == expect.width && header.height == expect.height &&
++                  header.blockWidth == expect.blockWidth &&
++                  header.blockHeight == expect.blockHeight && header.decoder == expect.decoder &&
++                  header.dataSize == expect.dataSize && header.pixelBytes == expect.pixelBytes &&
++                  ReadAll(h, output, static_cast<size_t>(header.pixelBytes)) &&
++                  XXH3_64bits(output, static_cast<size_t>(header.pixelBytes)) == header.pixelHash;
++        if (ok)
++        {
++            // Least recently used is decided by the last write time: mark this file as used.
++            FILETIME now;
++            GetSystemTimeAsFileTime(&now);
++            SetFileTime(h, nullptr, nullptr, &now);
++        }
++        CloseHandle(h);
++        if (!ok)
++        {
++            DeleteFileW(file.c_str());
++        }
++        return ok;
++    }
++
++    void store(std::wstring &&file, const Header &header, const uint8_t *pixels)
++    {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            if (mQueuedBytes + header.pixelBytes > kMaxQueuedBytes)
++            {
++                return;
++            }
++            mQueuedBytes += header.pixelBytes;  // reserved; released by the writer or below
++        }
++        Job job;
++        job.file   = std::move(file);
++        job.header = header;
++        job.pixels.assign(pixels, pixels + header.pixelBytes);
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mQueue.push_back(std::move(job));
++        }
++        mWake.notify_one();
++    }
++
++  private:
++    Cache()
++    {
++        if (!wsa_config::GetBool("texture_cache", "ANGLE_WSA_TEXTURE_CACHE", true))
++        {
++            return;
++        }
++        const std::string dir = wsa_config::FolderPath("angle-texture-cache\\v1");
++        if (dir.empty() || !(angle::IsDirectory(dir.c_str()) || angle::CreateDirectories(dir)))
++        {
++            return;
++        }
++        mDir       = dir;
++        mDirW      = angle::Widen(dir);
++        // 0 turns the cache off; anything else is held between 64 MB and 1 TB.
++        const int64_t maxMb = wsa_config::GetInt("texture_cache_max_mb",
++                                                 "ANGLE_WSA_TEXTURE_CACHE_MAX_MB", 8192);
++        mMaxBytes = maxMb <= 0 ? 0
++                               : static_cast<uint64_t>(std::clamp<int64_t>(maxMb, 64, 1 << 20))
++                                     << 20;
++        mMinPixels = static_cast<uint64_t>(std::max<int64_t>(
++            1, wsa_config::GetInt("texture_cache_min_pixels", "ANGLE_WSA_TEXTURE_CACHE_MIN_PIXELS",
++                                  1024 * 1024)));
++        if (mMaxBytes == 0)
++        {
++            return;
++        }
++        mEnabled = true;
++        HANDLE thread = CreateThread(nullptr, 0, &WriterMain, this, 0, nullptr);
++        if (thread == nullptr)
++        {
++            mEnabled = false;
++            return;
++        }
++        CloseHandle(thread);
++    }
++
++    static DWORD WINAPI WriterMain(void *param)
++    {
++        static_cast<Cache *>(param)->writerLoop();
++        return 0;
++    }
++
++    void writerLoop()
++    {
++        // Low CPU, I/O and memory priority: the Android VM and the game come first.
++        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
++        uint64_t total = scan(true);
++        if (total > mMaxBytes)
++        {
++            total = evict(total);
++        }
++        for (;;)
++        {
++            Job job;
++            {
++                std::unique_lock<std::mutex> lock(mMutex);
++                mWake.wait(lock, [this] { return !mQueue.empty(); });
++                job = std::move(mQueue.front());
++                mQueue.pop_front();
++                mQueuedBytes -= job.header.pixelBytes;
++            }
++            if (GetFileAttributesW(job.file.c_str()) != INVALID_FILE_ATTRIBUTES)
++            {
++                continue;
++            }
++            job.header.pixelHash = XXH3_64bits(job.pixels.data(), job.pixels.size());
++            if (write(job))
++            {
++                total += sizeof(Header) + job.header.pixelBytes;
++                if (total > mMaxBytes)
++                {
++                    total = evict(total);
++                }
++            }
++        }
++    }
++
++    bool write(const Job &job)
++    {
++        const std::wstring tmp = job.file + L".tmp";
++        HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND)
++        {
++            // The launcher may have cleared the folder while WSA was running.
++            angle::CreateDirectories(mDir);
++            h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
++                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++        }
++        if (h == INVALID_HANDLE_VALUE)
++        {
++            return false;
++        }
++        const bool ok = WriteAll(h, &job.header, sizeof(job.header)) &&
++                        WriteAll(h, job.pixels.data(), job.pixels.size());
++        CloseHandle(h);
++        if (!ok || !MoveFileExW(tmp.c_str(), job.file.c_str(), MOVEFILE_REPLACE_EXISTING))
++        {
++            DeleteFileW(tmp.c_str());
++            return false;
++        }
++        return true;
++    }
++
++    // Total size of the cache files; removes leftover temporary files when asked.
++    uint64_t scan(bool removeTemporary)
++    {
++        uint64_t total         = 0;
++        WIN32_FIND_DATAW found = {};
++        HANDLE find            = FindFirstFileW((mDirW + L"\\*").c_str(), &found);
++        if (find == INVALID_HANDLE_VALUE)
++        {
++            return 0;
++        }
++        do
++        {
++            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
++            {
++                continue;
++            }
++            const std::wstring name = found.cFileName;
++            if (name.size() > 4 && name.compare(name.size() - 4, 4, L".tmp") == 0)
++            {
++                if (removeTemporary)
++                {
++                    DeleteFileW((mDirW + L"\\" + name).c_str());
++                }
++                continue;
++            }
++            total += (static_cast<uint64_t>(found.nFileSizeHigh) << 32) | found.nFileSizeLow;
++        } while (FindNextFileW(find, &found));
++        FindClose(find);
++        return total;
++    }
++
++    // Deletes the least recently used files until the cache is at 90% of its maximum.
++    uint64_t evict(uint64_t total)
++    {
++        struct Entry
++        {
++            uint64_t time;
++            uint64_t size;
++            std::wstring name;
++        };
++        std::vector<Entry> entries;
++        WIN32_FIND_DATAW found = {};
++        HANDLE find            = FindFirstFileW((mDirW + L"\\*.tex").c_str(), &found);
++        if (find == INVALID_HANDLE_VALUE)
++        {
++            return total;
++        }
++        do
++        {
++            if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
++            {
++                entries.push_back(Entry{
++                    (static_cast<uint64_t>(found.ftLastWriteTime.dwHighDateTime) << 32) |
++                        found.ftLastWriteTime.dwLowDateTime,
++                    (static_cast<uint64_t>(found.nFileSizeHigh) << 32) | found.nFileSizeLow,
++                    found.cFileName});
++            }
++        } while (FindNextFileW(find, &found));
++        FindClose(find);
++        std::sort(entries.begin(), entries.end(),
++                  [](const Entry &a, const Entry &b) { return a.time < b.time; });
++        uint64_t now        = 0;
++        for (const Entry &e : entries)
++        {
++            now += e.size;
++        }
++        const uint64_t target = mMaxBytes / 10 * 9;
++        for (const Entry &e : entries)
++        {
++            if (now <= target)
++            {
++                break;
++            }
++            if (DeleteFileW((mDirW + L"\\" + e.name).c_str()))
++            {
++                now -= e.size;
++            }
++        }
++        return now;
++    }
++
++    static bool ReadAll(HANDLE h, void *buffer, size_t size)
++    {
++        uint8_t *at = static_cast<uint8_t *>(buffer);
++        while (size > 0)
++        {
++            DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 30));
++            DWORD done  = 0;
++            if (!ReadFile(h, at, chunk, &done, nullptr) || done == 0)
++            {
++                return false;
++            }
++            at += done;
++            size -= done;
++        }
++        return true;
++    }
++
++    static bool WriteAll(HANDLE h, const void *buffer, size_t size)
++    {
++        const uint8_t *at = static_cast<const uint8_t *>(buffer);
++        while (size > 0)
++        {
++            DWORD chunk = static_cast<DWORD>(std::min<size_t>(size, 1u << 30));
++            DWORD done  = 0;
++            if (!WriteFile(h, at, chunk, &done, nullptr) || done == 0)
++            {
++                return false;
++            }
++            at += done;
++            size -= done;
++        }
++        return true;
++    }
++
++    bool mEnabled       = false;
++    std::string mDir;
++    std::wstring mDirW;
++    uint64_t mMaxBytes  = 0;
++    uint64_t mMinPixels = 0;
++    std::mutex mMutex;
++    std::condition_variable mWake;
++    std::deque<Job> mQueue;
++    uint64_t mQueuedBytes = 0;
++};
++
++Header MakeHeader(uint32_t decoder,
++                  uint32_t width,
++                  uint32_t height,
++                  uint32_t blockWidth,
++                  uint32_t blockHeight,
++                  size_t dataSize)
++{
++    Header header = {};
++    memcpy(header.magic, kMagic, sizeof(kMagic));
++    header.width       = width;
++    header.height      = height;
++    header.blockWidth  = blockWidth;
++    header.blockHeight = blockHeight;
++    header.decoder     = decoder;
++    header.dataSize    = dataSize;
++    header.pixelBytes  = static_cast<uint64_t>(width) * height * 4;
++    return header;
++}
++
++bool Wanted(Cache &cache, uint32_t width, uint32_t height)
++{
++    const uint64_t pixels = static_cast<uint64_t>(width) * height;
++    return cache.enabled() && pixels >= cache.minPixels() && pixels * 4 <= kMaxImageBytes;
++}
++}  // namespace
++
++bool Enabled()
++{
++    return Cache::Get().enabled();
++}
++
++bool Lookup(uint32_t decoder,
++            uint32_t width,
++            uint32_t height,
++            uint32_t blockWidth,
++            uint32_t blockHeight,
++            const uint8_t *data,
++            size_t dataSize,
++            uint8_t *output,
++            Key *key)
++{
++    *key         = Key();
++    Cache &cache = Cache::Get();
++    if (!Wanted(cache, width, height) || data == nullptr || output == nullptr)
++    {
++        return false;
++    }
++    const uint64_t start = wsa_perf::Now();
++    *key = cache.keyFor(decoder, width, height, blockWidth, blockHeight, data, dataSize);
++    const bool hit = cache.lookup(
++        cache.fileFor(*key), MakeHeader(decoder, width, height, blockWidth, blockHeight, dataSize),
++        output);
++    if (hit)
++    {
++        wsa_perf::Record(wsa_perf::Cat::TextureCacheRead, start, width, height,
++                         blockWidth * 16 + blockHeight);
++    }
++    return hit;
++}
++
++void Store(const Key &key,
++           uint32_t decoder,
++           uint32_t width,
++           uint32_t height,
++           uint32_t blockWidth,
++           uint32_t blockHeight,
++           size_t dataSize,
++           const uint8_t *output)
++{
++    Cache &cache = Cache::Get();
++    if (!key.valid || !Wanted(cache, width, height) || output == nullptr)
++    {
++        return;
++    }
++    cache.store(cache.fileFor(key),
++                MakeHeader(decoder, width, height, blockWidth, blockHeight, dataSize), output);
++}
++#else
++bool Enabled()
++{
++    return false;
++}
++bool Lookup(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t *, size_t, uint8_t *,
++            Key *key)
++{
++    *key = Key();
++    return false;
++}
++void Store(const Key &, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t, const uint8_t *) {}
++#endif  // defined(ANGLE_PLATFORM_WINDOWS)
++}  // namespace wsa_texture_cache
++}  // namespace angle
++
++#pragma clang diagnostic pop
+diff --git a/src/libANGLE/WsaTextureCache.h b/src/libANGLE/WsaTextureCache.h
+new file mode 100644
+index 0000000000..1a80e3c6f6
+--- /dev/null
++++ b/src/libANGLE/WsaTextureCache.h
+@@ -0,0 +1,60 @@
++//
++// WSA-Next (mugimido fork): decoded ASTC textures on disk.
++//
++// gfxstream decodes every ASTC image a guest app uploads to RGBA8 on the CPU, each time it is
++// uploaded. A game shows the same illustrations again and again (and in every session), so
++// decoded images of at least texture_cache_min_pixels are kept in
++// %LOCALAPPDATA%\WSA-Next\angle-texture-cache\v1, keyed by a 128-bit hash of the compressed data
++// and its size and block size; a later upload of the same data reads the decoded image back
++// instead of decoding it. Writes happen on a background thread; the directory is kept under
++// texture_cache_max_mb by deleting the least recently used files. Settings: see mugimido.ini
++// (texture_cache, texture_cache_max_mb, texture_cache_min_pixels).
++//
++
++#ifndef LIBANGLE_WSATEXTURECACHE_H_
++#define LIBANGLE_WSATEXTURECACHE_H_
++
++#include <cstddef>
++#include <cstdint>
++
++namespace angle
++{
++namespace wsa_texture_cache
++{
++bool Enabled();
++
++// Identity of one image in the cache: computed once by Lookup() and handed to Store().
++struct Key
++{
++    bool valid = false;
++    uint64_t high = 0;
++    uint64_t low  = 0;
++};
++
++// `decoder` identifies which decoder's pixels are wanted (0 = gfxstream's, 1 = the fork's): an
++// image decoded by one is never served for the other. Fills `output` (width * height * 4 bytes)
++// and returns true when the image is in the cache; otherwise sets `key` for Store().
++bool Lookup(uint32_t decoder,
++            uint32_t width,
++            uint32_t height,
++            uint32_t blockWidth,
++            uint32_t blockHeight,
++            const uint8_t *data,
++            size_t dataSize,
++            uint8_t *output,
++            Key *key);
++
++// Queues a decoded image for writing (copies `output`; hashing and writing happen on the
++// cache's own thread).
++void Store(const Key &key,
++           uint32_t decoder,
++           uint32_t width,
++           uint32_t height,
++           uint32_t blockWidth,
++           uint32_t blockHeight,
++           size_t dataSize,
++           const uint8_t *output);
++}  // namespace wsa_texture_cache
++}  // namespace angle
++
++#endif  // LIBANGLE_WSATEXTURECACHE_H_
 diff --git a/src/libGLESv2.gni b/src/libGLESv2.gni
-index edd1e0b4f5..a1743b5270 100644
+index edd1e0b4f5..dcab755eba 100644
 --- a/src/libGLESv2.gni
 +++ b/src/libGLESv2.gni
-@@ -262,6 +262,7 @@ libangle_includes = [
+@@ -262,6 +262,8 @@ libangle_includes = [
  libangle_headers = [
    "src/libANGLE/AttributeMap.h",
    "src/libANGLE/BlobCache.h",
 +  "src/libANGLE/WsaPerfTrace.h",
++  "src/libANGLE/WsaTextureCache.h",
    "src/libANGLE/Buffer.h",
    "src/libANGLE/Caps.h",
    "src/libANGLE/CLBitField.h",
-@@ -414,6 +415,7 @@ libangle_headers = [
+@@ -414,6 +416,8 @@ libangle_headers = [
  libangle_sources = [
    "src/libANGLE/AttributeMap.cpp",
    "src/libANGLE/BlobCache.cpp",
 +  "src/libANGLE/WsaPerfTrace.cpp",
++  "src/libANGLE/WsaTextureCache.cpp",
    "src/libANGLE/Buffer.cpp",
    "src/libANGLE/Caps.cpp",
    "src/libANGLE/Compiler.cpp",

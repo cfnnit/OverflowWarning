@@ -47,10 +47,17 @@ A WSA-Next update overwrites these DLLs.
 
 ## Switches
 
+Settings live in `%LOCALAPPDATA%\WSA-Next\mugimido.ini` (written by the launcher in
+`tools/launcher`, contract in `tools/launcher/SPEC.md`); the environment variables below
+override it. They take effect at the next WSA start.
+
 - `ANGLE_WSA_DISK_CACHE=0`: no disk blob cache. `ANGLE_WSA_DISK_CACHE_DIR`: other directory.
 - `ANGLE_WSA_GUEST_ASTC=0`: do not patch gfxstream's ASTC gate in memory.
 - `ANGLE_WSA_ASTC_DECODER=gfxstream`: decode ASTC with gfxstream's own 2-thread decoder.
 - `ANGLE_WSA_ASTC_THREADS=<n>`: threads for the fork's decoder (default 4).
+- `texture_cache` / `ANGLE_WSA_TEXTURE_CACHE`: decoded ASTC images of at least
+  `texture_cache_min_pixels` (default 1024x1024) kept in `angle-texture-cache\v1`, up to
+  `texture_cache_max_mb` (default 8192, 0 = off), least recently used deleted first.
 - Directory `%LOCALAPPDATA%\WSA-Next\angle-trace` present at WSA start: per-second timing CSVs there.
 
 ## Measured (2026-12-17, same game, normal play)
@@ -63,3 +70,10 @@ A WSA-Next update overwrites these DLLs.
 | decodes of 50 ms or more | 197, median 150 ms | 49, median 62 ms |
 
 The fork decoder's output matched gfxstream's within 1/255 on every checked image (12 of 12).
+
+Texture cache, same session after a game restart: 88 large images read back from the cache in
+13 ms on average; the same sizes decoded in 52-237 ms (median by size). About 16 MB per cached
+image; 2.2 GB after two short sessions.
+
+Battle, same stage, with the ARM cpuinfo reporting 4 processors (launcher option, default on)
+against the stock 2: 39.0 against 23.7 frames per second on average outside loading.
