@@ -3,7 +3,7 @@
 * 모든 게임 이미지 및 리소스의 저작권은 AISNO Games에 있습니다.
 * 본 프로그램은 비영리 목적의 팬 메이드 도구이며, 공식 서비스와 무관합니다.
 
-**Overflow Warning**은 무기미도(Path to Nowhere)를 Windows의
+**Overflow Warning**은 무기미도를 Windows의
 [WSA-Next](https://github.com/wesmar/wsa-next)(Windows용 Android)에서 더 부드럽게 돌리기 위한
 비공식 팬 메이드 런처입니다. **Oww**는 이 프로젝트가 만든 그래픽 모듈(ANGLE DLL)입니다.
 게임 파일이나 그림은 들어 있지 않고 수정하지도 않습니다. 게임 개발사·배급사, Microsoft, Google,
@@ -47,7 +47,7 @@ Discord: https://discord.gg/H3dVYcMAyx
 ## English
 
 **Overflow Warning** is an unofficial, non-commercial fan-made launcher that runs Path to Nowhere
-(무기미도) more smoothly on [WSA-Next](https://github.com/wesmar/wsa-next) (Android for Windows).
+more smoothly on [WSA-Next](https://github.com/wesmar/wsa-next) (Android for Windows).
 **Oww** is this project's graphics module (ANGLE DLLs). It contains no game files or pictures and
 does not modify them. It is not affiliated with the game's developer or publisher, Microsoft, Google
 or the WSA-Next project.
